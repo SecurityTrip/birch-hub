@@ -14,6 +14,15 @@ Birch Hub 0.1.0 is a standalone desktop launcher for Birch tools, built with Rus
 
 **Development status.** Without configured publisher keys, the corresponding feed stays off. A fresh build can discover and launch local applications and open the official release page on request. The online installation and self-update paths need signed releases and a separate test of the real installers on isolated systems. Hub never reports the list of installed applications.
 
+## Installation statistics
+
+By default, a running Hub sends three fields to `https://api.birchpad.ru/v2/products/birch-hub/activity`. They are a random UUID v4 for the Hub profile, Hub version and platform. The report excludes the list of apps, file paths and editor ID. The service stores the ID, current version, platform and the times of the first and most recent reports.
+
+The first attempt can occur after 30 seconds, with at most one attempt per UTC day. Catalog and update requests are independent. Reports never go to GitHub. Debug builds and the `--status`, `--offline` and `--demo` modes send no statistics.
+
+Expand **Birch Hub** and turn off **Installation statistics**. This removes the local ID from `statistics.json` in the Hub profile. Past reports still count on the server. Turning it back on creates a fresh ID. To disable reports before the first launch, create this file with `{"enabled":false}` in advance.
+The Hub profile is in `%LOCALAPPDATA%\BirchHub\profile` on Windows, `~/Library/Application Support/BirchHub` on macOS and `$XDG_DATA_HOME/birch-hub` (default `~/.local/share/birch-hub`) on Linux.
+
 ## Build and test
 
 Use the toolchain specified in `rust-toolchain.toml`. See [CI](.github/workflows/checks.yml) for Linux packages. Windows requires the MSVC build tools and Windows SDK.

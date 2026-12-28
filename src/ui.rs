@@ -10,13 +10,16 @@ use gpui_kit::{
 use serde::{Deserialize, Serialize};
 use std::{
     path::PathBuf,
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
 use crate::{
     library::{Library, Mode, Task},
-    platform,
+    platform, statistics,
     transfer::{self, Applied, Progress, Staged},
 };
 
@@ -53,7 +56,17 @@ impl Step {
     }
 }
 
+#[derive(Default)]
+struct ActivityPreference {
+    enabled: bool,
+    busy: bool,
+    save_failed: bool,
+    // Never re-enable an old worker after a rapid off/on toggle.
+    allowed: Arc<AtomicBool>,
+}
+
 pub struct Hub {
+    activity: ActivityPreference,
     profile: Option<PathBuf>,
     mode: Mode,
     library: Library,
@@ -70,6 +83,7 @@ pub struct Hub {
 
 impl Drop for Hub {
     fn drop(&mut self) {
+        self.activity.allowed.store(false, Ordering::Release);
         if let Step::Downloading(_, progress) = &self.step {
             progress.cancelled.store(true, Ordering::Relaxed);
         }
@@ -93,6 +107,7 @@ impl Hub {
                     == Language::Ru,
             });
         let mut hub = Self {
+            activity: ActivityPreference::default(),
             mode,
             profile,
             preferences,
@@ -137,6 +152,7 @@ impl Hub {
         .detach();
         hub.theme(cx);
         hub.refresh(cx);
+        hub.start_activity(cx);
         hub
     }
 
@@ -242,6 +258,79 @@ impl Hub {
                 self.message = Some(Message::CannotSave);
             }
         }
+        cx.notify();
+    }
+
+    fn start_activity(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = self.profile.clone() else {
+            return;
+        };
+        if self.mode == Mode::Demo {
+            return;
+        }
+        self.activity.busy = true;
+        let scheduled = statistics::scheduled(self.mode);
+        let load_dir = dir.clone();
+        let read = cx.background_spawn(async move { statistics::enabled(&load_dir) });
+        cx.spawn(async move |this, cx| {
+            let initial = read.await;
+            if this
+                .update(cx, |hub, cx| hub.activity_saved(initial, cx))
+                .is_err()
+                || !scheduled
+            {
+                return;
+            }
+            cx.background_executor()
+                .timer(statistics::FIRST_DELAY)
+                .await;
+            loop {
+                let Ok(allowed) = this.read_with(cx, |hub, _| hub.activity.allowed.clone()) else {
+                    break;
+                };
+                if allowed.load(Ordering::Acquire) {
+                    let profile = dir.clone();
+                    cx.background_spawn(async move {
+                        // Fail quietly and never interrupt launch, installs or feed refresh.
+                        let _ = statistics::report(&profile, crate::library::now(), &allowed);
+                    })
+                    .await;
+                }
+                cx.background_executor().timer(statistics::POLL).await;
+            }
+        })
+        .detach();
+    }
+
+    fn activity_saved(&mut self, result: anyhow::Result<bool>, cx: &mut Context<Self>) {
+        self.activity.busy = false;
+        self.activity.save_failed = result.is_err();
+        self.activity.enabled = result.unwrap_or(false);
+        self.activity.allowed = Arc::new(AtomicBool::new(self.activity.enabled));
+        cx.notify();
+    }
+
+    fn set_activity(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.activity.busy || self.mode == Mode::Demo {
+            return;
+        }
+        let Some(dir) = self.profile.clone() else {
+            return;
+        };
+        self.activity.allowed.store(false, Ordering::Release);
+        self.activity.busy = true;
+        self.activity.enabled = enabled;
+        self.activity.save_failed = false;
+        let save =
+            cx.background_spawn(
+                async move { statistics::set_enabled(&dir, enabled).map(|_| enabled) },
+            );
+        cx.spawn(async move |this, cx| {
+            let result = save.await;
+            this.update(cx, |hub, cx| hub.activity_saved(result, cx))
+                .ok();
+        })
+        .detach();
         cx.notify();
     }
 

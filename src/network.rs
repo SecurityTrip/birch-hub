@@ -8,6 +8,7 @@ use birch_feed::MAX_ENVELOPE_BYTES;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use url::Url;
 
+const ACTIVITY_URL: &str = "https://api.birchpad.ru/v2/products/birch-hub/activity";
 pub const CATALOG_URL: &str = "https://api.birchpad.ru/v2/catalog";
 pub const UPDATE_URL: &str = "https://api.birchpad.ru/v2/products/birch-hub/updates";
 pub const ALLOWED_HOSTS: &[&str] = &[
@@ -24,6 +25,24 @@ pub trait Fetch {
 pub struct Http(ureq::Agent);
 
 impl Http {
+    /// Activity never follows redirects or uses a release mirror.
+    pub fn post_activity(&self, body: &[u8]) -> Result<()> {
+        let response = self
+            .0
+            .post(ACTIVITY_URL)
+            .config()
+            .max_redirects(0)
+            .timeout_global(Some(Duration::from_secs(10)))
+            .build()
+            .header("Content-Type", "application/json")
+            .send(body)?;
+        ensure!(
+            response.status().as_u16() == 204,
+            "unexpected activity response"
+        );
+        Ok(())
+    }
+
     pub fn new() -> Self {
         let tls = TlsConfig::builder()
             .provider(TlsProvider::Rustls)

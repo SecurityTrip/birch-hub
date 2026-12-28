@@ -662,6 +662,7 @@ dependencies = [
  "tray-icon",
  "ureq",
  "url",
+ "uuid",
  "velopack",
 ]
 

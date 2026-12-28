@@ -15,6 +15,7 @@ use gpui_kit::{
     component::{
         Disableable, Icon, Sizable,
         button::{Button, ButtonVariants},
+        switch::Switch,
     },
     div,
     prelude::*,
@@ -200,6 +201,21 @@ impl Hub {
         if parts.is_empty() {
             parts.push(self.t("Текстовый редактор", "Text editor").into());
         }
+        if id == HUB
+            && self.mode != Mode::Demo
+            && self.profile.is_some()
+            && !self.activity.busy
+            && parts.len() == 1
+        {
+            parts.push(
+                if self.activity.enabled {
+                    self.t("Статистика вкл.", "Stats on")
+                } else {
+                    self.t("Статистика выкл.", "Stats off")
+                }
+                .to_owned(),
+            );
+        }
         parts.join("   ·   ")
     }
 
@@ -232,6 +248,43 @@ impl Hub {
             && let Some(app) = &self.library.editor
         {
             info = info.child(self.small(app.path.display().to_string()).truncate());
+        }
+        if id == HUB && self.mode != Mode::Demo && self.profile.is_some() {
+            let label = self.t("Статистика установок", "Installation statistics");
+            let description = self.t(
+                "Раз в сутки Hub отправляет на api.birchpad.ru случайный ID, версию и платформу. При отключении локальный ID удаляется.",
+                "Once per UTC day, send a random Hub ID, version and platform to api.birchpad.ru. Turning this off deletes the local ID.",
+            );
+            info = info
+                .child(
+                    Switch::new("installation-statistics")
+                        .label(label)
+                        .accessibility_label(label)
+                        .checked(self.activity.enabled)
+                        .disabled(self.activity.busy)
+                        .on_change(
+                            cx.listener(|hub, checked: &bool, _, cx| {
+                                hub.set_activity(*checked, cx)
+                            }),
+                        ),
+                )
+                .child(self.small(description));
+            if self.activity.save_failed {
+                info = info
+                    .child(self.small(self.t(
+                        "Ошибка настроек. Отправка остановлена до перезапуска.",
+                        "Settings error. Reporting is paused until restart.",
+                    )))
+                    .child(
+                        row().child(
+                            Button::new("retry-statistics-off")
+                                .small()
+                                .outline()
+                                .label(self.t("Повторить отключение", "Retry disabling"))
+                                .on_click(cx.listener(|hub, _, _, cx| hub.set_activity(false, cx))),
+                        ),
+                    );
+            }
         }
         if let Some(release) = self.library.latest(id) {
             let mut items: Vec<_> = release.installers.iter().collect();

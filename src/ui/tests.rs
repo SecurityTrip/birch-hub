@@ -103,3 +103,49 @@ fn tray_layout_fits_both_actions_in_the_popup(cx: &mut TestAppContext) {
         }
     });
 }
+
+#[gpui_kit::test]
+fn activity_setting_can_be_disabled_offline_without_generating_an_id(cx: &mut TestAppContext) {
+    let (hub, cx) = window(cx);
+    let dir = tempfile::tempdir().unwrap();
+    hub.update(cx, |h, cx| {
+        h.mode = Mode::Offline;
+        h.profile = Some(dir.path().to_path_buf());
+        h.expanded = Some(crate::library::HUB.to_owned());
+        h.start_activity(cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(hub.read_with(cx, |h, _| h.activity.enabled));
+    cx.update(|w, cx| {
+        w.render_frame(cx);
+        w.click("installation-statistics", cx);
+    });
+    cx.run_until_parked();
+    assert!(!hub.read_with(cx, |h, _| h.activity.enabled));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("statistics.json")).unwrap(),
+        r#"{"enabled":false}"#
+    );
+}
+
+#[gpui_kit::test]
+fn failed_opt_out_blocks_further_attempts_and_preserves_the_error(cx: &mut TestAppContext) {
+    let (hub, cx) = window(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let invalid = dir.path().join("file");
+    std::fs::write(&invalid, b"unchanged").unwrap();
+    hub.update(cx, |h, cx| {
+        h.mode = Mode::Offline;
+        h.profile = Some(invalid.clone());
+        h.activity_saved(Ok(true), cx);
+        let permit = h.activity.allowed.clone();
+        h.set_activity(false, cx);
+        assert!(!permit.load(Ordering::Acquire));
+    });
+    cx.run_until_parked();
+    assert!(hub.read_with(cx, |h, _| h.activity.save_failed
+        && !h.activity.enabled
+        && !h.activity.allowed.load(Ordering::Acquire)));
+    assert_eq!(std::fs::read(invalid).unwrap(), b"unchanged");
+}

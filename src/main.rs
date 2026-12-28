@@ -9,6 +9,7 @@ mod network;
 mod platform;
 mod popup;
 mod self_update;
+mod statistics;
 mod transfer;
 mod tray;
 mod ui;
