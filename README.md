@@ -30,7 +30,7 @@ cargo test --locked
 
 `--show` opens the panel immediately. A second launch does not change the mode or profile of the running instance. `--status` prints a short summary without opening a window. `--offline` disables network requests and web links. `--demo` is only available in debug builds. It uses the [test fixtures](tests/fixtures/README.md) and fixed time with no real application launches or downloads. The optional `ui-driver` feature enables GPUI Kit test automation in debug builds. Never distribute a build with the driver enabled.
 
-[Packaging](packaging/README.md) covers Windows Setup, ZIP, full self-update package, Linux ZIP and macOS disk images. The CI package job is manual. It never creates a release or signs production artifacts.
+[Packaging](packaging/README.md) covers Windows Setup, ZIP, full self-update package, Linux ZIP and macOS disk images. The CI package job is manual. It never creates a release or signs production artifacts. See [Windows update feed](packaging/update-feed.md) for the separate signing procedure.
 
 ## Feed configuration
 

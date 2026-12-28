@@ -1,17 +1,23 @@
-name: Birch Hub checks and test packages
+name: Birch Hub checks and packages
 
 on:
   pull_request:
   push:
     branches: [main]
-  # Only a manual run builds test packages. No tag or release is created.
+  # Only a manual run builds packages. No tag or release is created.
   workflow_dispatch:
+    inputs:
+      candidate:
+        type: boolean
+        description: Embed public publisher keys for a release candidate (main only)
+        required: false
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: hub-${{ github.event_name }}-${{ github.ref }}
+  group: hub-${{ github.event_name }}-${{ github.ref }}-${{ inputs.candidate }}
   cancel-in-progress: true
 
 env:
@@ -20,6 +26,7 @@ env:
 
 jobs:
   check:
+    if: ${{ !inputs.candidate || (github.repository == 'SecurityTrip/birch-hub' && github.ref == 'refs/heads/main') }}
     strategy:
       fail-fast: false
       matrix:
@@ -56,7 +63,31 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         with:
           python-version: "3.13"
-      - name: Build test binaries
+      - name: Configure independent public keys for the candidate
+        if: inputs.candidate
+        shell: python
+        env:
+          BIRCH_REGISTRY_TRUSTED_KEYS: ${{ vars.BIRCH_REGISTRY_TRUSTED_KEYS }}
+          BIRCH_HUB_TRUSTED_KEYS: ${{ vars.BIRCH_HUB_TRUSTED_KEYS }}
+        run: |
+          import base64, os
+          seen = set()
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf8") as env:
+              for scope in ("REGISTRY", "HUB"):
+                  name = "BIRCH_" + scope + "_TRUSTED_KEYS"
+                  pins = os.environ[name].replace(",", " ").split()
+                  if not pins:
+                      raise SystemExit("Missing " + name)
+                  for pin in pins:
+                      raw = base64.b64decode(pin, validate=True)
+                      if len(raw) != 32 or base64.b64encode(raw).decode() != pin or raw in seen:
+                          raise SystemExit("Invalid or duplicate public key")
+                      seen.add(raw)
+                  print(name + "=" + ",".join(pins), file=env)
+              base = "https://github.com/SecurityTrip/"
+              print("BIRCH_REGISTRY_FALLBACK=" + base + "birch-registry/releases/download/catalog/catalog.json", file=env)
+              print("BIRCH_HUB_FALLBACK=" + base + "birch-hub/releases/download/updates/birch-hub-updates.json", file=env)
+      - name: Build release binaries
         if: github.event_name == 'workflow_dispatch'
         shell: bash
         run: |
@@ -90,9 +121,21 @@ jobs:
           retention-days: 3
           compression-level: 0
 
+  feed-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - run: "python -m pip install --only-binary=:all: cryptography==46.0.5"
+      - run: python -B -m unittest discover -s packaging -p test_update_feed.py
+
   collect:
     if: github.event_name == 'workflow_dispatch'
-    needs: check
+    needs: [check, feed-tests]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -110,7 +153,7 @@ jobs:
         run: python packaging/package.py collect
       - uses: actions/upload-artifact@v7
         with:
-          name: birch-hub-test-packages
+          name: ${{ inputs.candidate && 'birch-hub-release-candidate' || 'birch-hub-test-packages' }}
           path: target/hub-packages/combined/
           if-no-files-found: error
           compression-level: 0

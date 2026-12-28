@@ -1,0 +1,180 @@
+name: Prepare signed Hub updates
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Select initial only before the first Hub feed has been published
+        required: true
+        type: choice
+        default: renew
+        options: [renew, initial]
+      sums_sha256:
+        description: Reviewed SHA-256 of the published SHA256SUMS.txt file
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: birch-hub-signing
+  cancel-in-progress: false
+
+jobs:
+  sign:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'SecurityTrip/birch-hub' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: hub-signing
+    env:
+      MODE: ${{ inputs.mode }}
+      BIRCH_HUB_TRUSTED_KEYS: ${{ vars.BIRCH_HUB_TRUSTED_KEYS }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - run: "python -m pip install --only-binary=:all: cryptography==46.0.5"
+
+      - name: Verify prior publication and fetch the pinned stable release
+        env:
+          SUMS_SHA256: ${{ inputs.sums_sha256 }}
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import sys
+          import time
+          import tomllib
+          from pathlib import Path
+          from urllib import error, parse, request
+          sys.path.insert(0, "packaging")
+          import update_feed as feed
+
+          require = feed.require
+          mode = os.environ["MODE"]
+          require(mode in ("renew", "initial"), "Unexpected signing mode")
+          pin = os.environ["SUMS_SHA256"].strip().lower()
+          require(re.fullmatch("[a-f0-9]{64}", pin), "Expected the exact SHA-256 of SHA256SUMS.txt")
+          version = tomllib.loads(Path("Cargo.toml").read_text("utf8"))["package"]["version"]
+          feed.stable(version)
+          keys = feed.pinned_keys()
+          directory = Path(os.environ["RUNNER_TEMP"]) / "hub-feed"
+          directory.mkdir()
+          api = "https://api.github.com/repos/SecurityTrip/birch-hub/releases/tags/"
+          name = "birch-hub-updates.json"
+          previous_url = "https://github.com/SecurityTrip/birch-hub/releases/download/updates/birch-hub-updates.json"
+
+          class Redirect(request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  url = parse.urlsplit(newurl)
+                  require(url.scheme == "https" and url.netloc in {
+                      "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com",
+                      "github-releases.githubusercontent.com"}, "Unexpected GitHub redirect")
+                  return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+          client = request.build_opener(Redirect())
+
+          def metadata(url, optional=False):
+              try:
+                  with client.open(url, timeout=45) as response:
+                      require(response.status == 200, "Unexpected HTTP status")
+                      data = response.read(feed.MAX_ENVELOPE + 1)
+              except error.HTTPError as exc:
+                  if optional and exc.code == 404 and exc.url == url:
+                      return None
+                  raise
+              require(0 < len(data) <= feed.MAX_ENVELOPE, "Invalid metadata length")
+              return data
+
+          previous = metadata(previous_url, optional=mode == "initial")
+          if mode == "initial":
+              require(previous is None, "Hub feed already exists. Use renew.")
+              info = metadata(api + "updates", optional=True)
+              if info is not None:
+                  published = json.loads(info)
+                  require(published["tag_name"] == "updates" and all(
+                      item["name"] != name for item in published["assets"]), "Hub feed already exists")
+          else:
+              feed.verify(previous, keys, int(time.time()), historical=True)
+              (directory / "previous.json").write_bytes(previous)
+
+          tag = "v" + version
+          release = json.loads(metadata(api + tag))
+          require(release["draft"] is False and release["prerelease"] is False and release["published_at"]
+                  and release["tag_name"] == tag and release["html_url"] == f"{feed.RELEASES}/tag/{tag}",
+                  "Expected the published stable Hub tag from Cargo.toml")
+
+          def fetch(filename, limit, expected):
+              matches = [item for item in release["assets"] if item["name"] == filename]
+              require(len(matches) == 1, "Expected one release asset: " + filename)
+              asset = matches[0]
+              url = f"{feed.RELEASES}/download/{tag}/{filename}"
+              size = asset["size"]
+              require(asset["browser_download_url"] == url and type(size) is int and 0 < size <= limit
+                      and asset["state"] == "uploaded", "Unexpected asset source, state or size")
+              if asset.get("digest"):
+                  require(asset["digest"] == "sha256:" + expected, "GitHub digest mismatch")
+              digest = hashlib.sha256()
+              with client.open(url, timeout=60) as response, (directory / filename).open("xb") as output:
+                  require(response.status == 200, "Unexpected release download status")
+                  while chunk := response.read(256 * 1024):
+                      require(output.tell() + len(chunk) <= size, "Oversized release file")
+                      output.write(chunk)
+                      digest.update(chunk)
+                  require(output.tell() == size and digest.hexdigest() == expected, "Release file mismatch")
+
+          sums = f"birch-hub-{version}-SHA256SUMS.txt"
+          package = feed.package_name(version)
+          fetch(sums, feed.MAX_ENVELOPE, pin)
+          checksums = (directory / sums).read_text("ascii").splitlines()
+          values = [line[:64].lower() for line in checksums if line[66:] == package]
+          require(len(values) == 1 and re.fullmatch("[a-f0-9]{64}", values[0]), "Missing or duplicate package checksum")
+          fetch(package, feed.MAX_PACKAGE, values[0])
+          feed.local_release(directory, version)
+          PY
+
+      - name: Sign the 30-day Hub update envelope
+        env:
+          BIRCH_HUB_SIGNING_KEYS: ${{ secrets.BIRCH_HUB_SIGNING_KEYS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          seeds="$BIRCH_HUB_SIGNING_KEYS"
+          unset BIRCH_HUB_SIGNING_KEYS
+          test -n "$seeds"
+          dir="$RUNNER_TEMP/hub-feed"
+          floor=(--previous "$dir/previous.json")
+          if [[ "$MODE" == initial ]]; then
+            floor=(--initial)
+          fi
+          stamp=$(date +%s)
+          printf '%s\n' "$seeds" | python packaging/update_feed.py build \
+            --input "$dir" --timestamp "$stamp" --expires "$((stamp + 30 * 86400))" \
+            "${floor[@]}" --out "$dir/birch-hub-updates.json"
+
+      - name: Independently verify the envelope against published bytes
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/hub-feed"
+          floor=()
+          if [[ "$MODE" == renew ]]; then
+            floor=(--previous "$dir/previous.json")
+          fi
+          python packaging/update_feed.py verify --input "$dir" \
+            "${floor[@]}" --feed "$dir/birch-hub-updates.json"
+          (cd "$dir" && sha256sum birch-hub-updates.json) >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: birch-hub-updates
+          path: ${{ runner.temp }}/hub-feed/birch-hub-updates.json
+          retention-days: 7
+          if-no-files-found: error
