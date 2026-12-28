@@ -76,7 +76,11 @@ fn main() {
     }
     let show_now = args.iter().any(|a| a == "--show");
     #[cfg(windows)]
-    let owner = match profile.as_deref().map(instance::start).transpose() {
+    let owner = match profile
+        .as_deref()
+        .map(|dir| instance::start(dir, show_now && statistics::scheduled(mode)))
+        .transpose()
+    {
         Ok(Some(instance::Start::Forwarded)) => return,
         Ok(Some(instance::Start::Primary(handle))) => Some(handle),
         Ok(None) => None,
@@ -110,12 +114,12 @@ fn main() {
                 ui::watch_tray(&hub, events, cx);
             }
             if show_now || !hub.read(cx).resident() {
-                show(hub, None, cx);
+                show(hub, None, show_now, cx);
             }
         });
 }
 
-fn show(hub: Entity<ui::Hub>, anchor: Option<tray::Anchor>, cx: &mut App) {
+fn show(hub: Entity<ui::Hub>, anchor: Option<tray::Anchor>, explicit: bool, cx: &mut App) {
     if hub.read(cx).creating {
         return;
     }
@@ -160,7 +164,12 @@ fn show(hub: Entity<ui::Hub>, anchor: Option<tray::Anchor>, cx: &mut App) {
     cx.spawn(async move |cx| {
         let result = open.await;
         cx.update(|cx| {
-            retained.update(cx, |app, _| app.creating = false);
+            retained.update(cx, |app, cx| {
+                app.creating = false;
+                if result.is_ok() && explicit && !driven {
+                    app.conversion(statistics::Event::Opened, cx);
+                }
+            });
             match result {
                 Err(e) => {
                     eprintln!("Birch Hub window failed: {e}");

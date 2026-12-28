@@ -251,10 +251,17 @@ impl Hub {
         }
         if id == HUB && self.mode != Mode::Demo && self.profile.is_some() {
             let label = self.t("Статистика установок", "Installation statistics");
-            let description = self.t(
-                "Раз в сутки Hub отправляет на api.birchpad.ru случайный ID, версию и платформу. При отключении локальный ID удаляется.",
-                "Once per UTC day, send a random Hub ID, version and platform to api.birchpad.ru. Turning this off deletes the local ID.",
-            );
+            let description = if self.library.platform == Some(Platform::WindowsX64) {
+                self.t(
+                    "Раз в сутки Hub отправляет на api.birchpad.ru случайный ID, версию и платформу. В течение 7 дней после установки из Birchpad Hub отдельно сообщает об открытии панели и запуске редактора из Hub. Эти события содержат ID и источник предложения, версию и платформу редактора. Отключение удаляет локальные ID.",
+                    "Hub sends a random ID, version and platform to api.birchpad.ru once per UTC day. For 7 days after setup from Birchpad, Hub separately reports panel opens and editor launches from Hub with the offer ID, offer source, editor version and platform. Turning this off deletes both local IDs.",
+                )
+            } else {
+                self.t(
+                    "Раз в сутки Hub отправляет на api.birchpad.ru случайный ID, версию и платформу. При отключении локальный ID удаляется.",
+                    "Once per UTC day, send a random Hub ID, version and platform to api.birchpad.ru. Turning this off deletes the local ID.",
+                )
+            };
             info = info
                 .child(
                     Switch::new("installation-statistics")

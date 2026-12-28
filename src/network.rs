@@ -8,6 +8,7 @@ use birch_feed::MAX_ENVELOPE_BYTES;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use url::Url;
 
+const CONVERSION_URL: &str = "https://api.birchpad.ru/v2/products/birch-hub/conversion";
 const ACTIVITY_URL: &str = "https://api.birchpad.ru/v2/products/birch-hub/activity";
 pub const CATALOG_URL: &str = "https://api.birchpad.ru/v2/catalog";
 pub const UPDATE_URL: &str = "https://api.birchpad.ru/v2/products/birch-hub/updates";
@@ -25,11 +26,19 @@ pub trait Fetch {
 pub struct Http(ureq::Agent);
 
 impl Http {
-    /// Activity never follows redirects or uses a release mirror.
     pub fn post_activity(&self, body: &[u8]) -> Result<()> {
+        self.post_statistics(ACTIVITY_URL, body)
+    }
+
+    pub fn post_conversion(&self, body: &[u8]) -> Result<()> {
+        self.post_statistics(CONVERSION_URL, body)
+    }
+
+    /// Statistics never follow redirects or use a release mirror.
+    fn post_statistics(&self, url: &'static str, body: &[u8]) -> Result<()> {
         let response = self
             .0
-            .post(ACTIVITY_URL)
+            .post(url)
             .config()
             .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(10)))
@@ -38,7 +47,7 @@ impl Http {
             .send(body)?;
         ensure!(
             response.status().as_u16() == 204,
-            "unexpected activity response"
+            "unexpected statistics response"
         );
         Ok(())
     }

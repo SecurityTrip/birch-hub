@@ -14,6 +14,9 @@ use uuid::{Uuid, Variant};
 
 use crate::{library::Mode, network::Http, platform};
 
+mod conversion;
+pub use conversion::{Conversions, Event};
+
 const FILE: &str = "statistics.json";
 pub const FIRST_DELAY: Duration = Duration::from_secs(30);
 pub const POLL: Duration = Duration::from_secs(3600);
@@ -76,7 +79,16 @@ fn lock(dir: &Path) -> Result<File> {
 }
 
 pub fn enabled(dir: &Path) -> Result<bool> {
-    Ok(State::read(dir)?.enabled)
+    if State::read(dir)?.enabled {
+        return Ok(true);
+    }
+    // The editor may have started Setup again since an earlier Hub opt-out.
+    let _guard = lock(dir)?;
+    let enabled = State::read(dir)?.enabled;
+    if !enabled {
+        conversion::forget(dir)?;
+    }
+    Ok(enabled)
 }
 
 /// Write the opt-out and forget the previous identity and scheduler together.
@@ -86,7 +98,14 @@ pub fn set_enabled(dir: &Path, enabled: bool) -> Result<()> {
     if enabled && State::read(dir).is_ok_and(|state| state.enabled) && dir.join(FILE).exists() {
         return Ok(());
     }
-    State::new(enabled).save(dir)
+    if enabled {
+        conversion::forget(dir)?;
+    }
+    let persisted = State::new(enabled).save(dir);
+    if !enabled {
+        conversion::forget(dir)?;
+    }
+    persisted
 }
 
 #[derive(Serialize)]

@@ -75,7 +75,7 @@ fn linked(meta: &fs::Metadata) -> bool {
     meta.is_symlink()
 }
 
-fn plain_file(path: &Path) -> bool {
+pub(crate) fn plain_file(path: &Path) -> bool {
     absolute(path)
         && path.ancestors().enumerate().all(|(index, part)| {
             fs::symlink_metadata(part).is_ok_and(|meta| {

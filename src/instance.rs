@@ -33,7 +33,10 @@ fn pending(path: &Path) -> Result<bool> {
     }
 }
 
-pub fn start(dir: &Path) -> Result<Start> {
+const DEFAULT_REQUEST: &str = "show-panel.request";
+const EXPLICIT_REQUEST: &str = "show-panel-explicit.request";
+
+pub fn start(dir: &Path, explicit: bool) -> Result<Start> {
     fs::create_dir_all(dir)?;
     let mut options = File::options();
     options.read(true).write(true).create(true).truncate(false);
@@ -44,10 +47,15 @@ pub fn start(dir: &Path) -> Result<Start> {
         options.share_mode(0x1 | 0x2); // FILE_SHARE_READ | FILE_SHARE_WRITE
     }
     let owner = options.open(dir.join("instance.lock"))?;
-    let request = dir.join("show-panel.request");
+    let request = dir.join(DEFAULT_REQUEST);
     if !claim(&owner)? {
         // create_new is atomic. Several launches before the next tray tick
         // coalesce without overwriting a pending request or passing arguments.
+        let request = if explicit {
+            dir.join(EXPLICIT_REQUEST)
+        } else {
+            request.clone()
+        };
         match File::create_new(&request) {
             Ok(_) => {}
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
@@ -71,9 +79,12 @@ pub fn start(dir: &Path) -> Result<Start> {
 }
 
 impl Instance {
-    /// Atomically consume a pending launch request.
-    pub fn take_request(&self) -> bool {
-        pending(&self.request).unwrap_or(false) && fs::remove_file(&self.request).is_ok()
+    /// Coalesce launches, preserving an explicit --show but never treating
+    /// a plain second launch or an offline process as a statistics event.
+    fn take_request(&self) -> Option<bool> {
+        let take = |path: &Path| pending(path).unwrap_or(false) && fs::remove_file(path).is_ok();
+        let explicit = take(&self.request.with_file_name(EXPLICIT_REQUEST));
+        (take(&self.request) || explicit).then_some(explicit)
     }
 }
 
@@ -86,7 +97,11 @@ pub fn listen(owner: Instance, hub: gpui_kit::Entity<crate::ui::Hub>, cx: &mut g
     let (tx, rx) = async_channel::bounded(1);
     let watch =
         notify::recommended_watcher(move |event: notify::Result<notify::Event>| match event {
-            Ok(e) if e.paths.iter().any(|p| p.ends_with("show-panel.request")) => {
+            Ok(e)
+                if e.paths
+                    .iter()
+                    .any(|p| p.ends_with(DEFAULT_REQUEST) || p.ends_with(EXPLICIT_REQUEST)) =>
+            {
                 let _ = tx.try_send(());
             }
             Err(_) => {
@@ -106,8 +121,8 @@ pub fn listen(owner: Instance, hub: gpui_kit::Entity<crate::ui::Hub>, cx: &mut g
     cx.spawn(async move |cx| {
         let mut watch = watch;
         loop {
-            if owner.take_request() {
-                cx.update(|cx| crate::show(hub.clone(), None, cx));
+            if let Some(explicit) = owner.take_request() {
+                cx.update(|cx| crate::show(hub.clone(), None, explicit, cx));
             }
             if watch.is_some() {
                 if rx.recv().await.is_err() {
@@ -128,7 +143,7 @@ mod tests {
     use std::thread;
 
     fn primary(dir: &Path) -> Instance {
-        let Start::Primary(instance) = start(dir).unwrap() else {
+        let Start::Primary(instance) = start(dir, false).unwrap() else {
             panic!("expected ownership");
         };
         instance
@@ -144,7 +159,7 @@ mod tests {
                 .map(|_| {
                     scope.spawn(|| {
                         barrier.wait();
-                        start(&dir).unwrap()
+                        start(&dir, false).unwrap()
                     })
                 })
                 .collect();
@@ -162,10 +177,28 @@ mod tests {
             })
             .collect();
         assert_eq!(owners.len(), 1);
-        assert!(owners[0].take_request());
-        assert!(!owners[0].take_request());
-        assert!(matches!(start(&dir).unwrap(), Start::Forwarded));
-        assert!(owners[0].take_request());
+        assert_eq!(owners[0].take_request(), Some(false));
+        assert_eq!(owners[0].take_request(), None);
+        assert!(matches!(start(&dir, false).unwrap(), Start::Forwarded));
+        assert_eq!(owners[0].take_request(), Some(false));
+    }
+
+    #[test]
+    fn explicit_and_implicit_requests_coalesce_without_leaking_into_later_launches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = primary(tmp.path());
+        assert!(matches!(start(tmp.path(), true).unwrap(), Start::Forwarded));
+        assert!(matches!(
+            start(tmp.path(), false).unwrap(),
+            Start::Forwarded
+        ));
+        assert_eq!(owner.take_request(), Some(true));
+        assert_eq!(owner.take_request(), None);
+        assert!(matches!(
+            start(tmp.path(), false).unwrap(),
+            Start::Forwarded
+        ));
+        assert_eq!(owner.take_request(), Some(false));
     }
 
     #[test]
@@ -175,16 +208,16 @@ mod tests {
         let b = tmp.path().join("b");
         let first = primary(&a);
         let other = primary(&b);
-        assert!(!first.take_request());
-        assert!(matches!(start(&a).unwrap(), Start::Forwarded));
-        assert!(!other.take_request());
+        assert_eq!(first.take_request(), None);
+        assert!(matches!(start(&a, false).unwrap(), Start::Forwarded));
+        assert_eq!(other.take_request(), None);
         drop(first);
 
         let next = primary(&a);
-        assert!(next.take_request());
-        assert!(!next.take_request());
+        assert_eq!(next.take_request(), Some(false));
+        assert_eq!(next.take_request(), None);
         drop(next);
-        assert!(!primary(&a).take_request());
+        assert_eq!(primary(&a).take_request(), None);
     }
 
     #[test]
@@ -192,13 +225,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("not-a-directory");
         fs::write(&path, b"unchanged").unwrap();
-        assert!(start(&path).is_err());
+        assert!(start(&path, false).is_err());
         assert_eq!(fs::read(path).unwrap(), b"unchanged");
 
         let first = primary(tmp.path());
         fs::write(&first.request, b"unexpected contents").unwrap();
-        assert!(start(tmp.path()).is_err());
-        assert!(!first.take_request());
+        assert!(start(tmp.path(), false).is_err());
+        assert_eq!(first.take_request(), None);
         assert_eq!(fs::read(&first.request).unwrap(), b"unexpected contents");
     }
 }

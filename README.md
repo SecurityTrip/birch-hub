@@ -23,6 +23,12 @@ The first attempt can occur after 30 seconds, with at most one attempt per UTC d
 Expand **Birch Hub** and turn off **Installation statistics**. This removes the local ID from `statistics.json` in the Hub profile. Past reports still count on the server. Turning it back on creates a fresh ID. To disable reports before the first launch, create this file with `{"enabled":false}` in advance.
 The Hub profile is in `%LOCALAPPDATA%\BirchHub\profile` on Windows, `~/Library/Application Support/BirchHub` on macOS and `$XDG_DATA_HOME/birch-hub` (default `~/.local/share/birch-hub`) on Linux.
 
+### Offers from the editor
+
+On Windows x64, the editor can create a temporary offer receipt in `%LOCALAPPDATA%\Birch\HubOffer\v1.json` if its own statistics are enabled. With statistics on, Hub can report when the user opens the panel or launches the editor from Hub within seven days. Starting in the system tray alone does not count as opening the panel.
+
+Each `POST https://api.birchpad.ru/v2/products/birch-hub/conversion` contains a random per-offer ID, source (automatic or Help), editor version, platform and event name. No persistent installation IDs are included. The service counts each action once per offer and keeps aggregate results after the measurement window. The Hub statistics switch controls both types of Hub reports.
+
 ## Build and test
 
 Use the toolchain specified in `rust-toolchain.toml`. See [CI](.github/workflows/checks.yml) for Linux packages. Windows requires the MSVC build tools and Windows SDK.

@@ -63,6 +63,7 @@ struct ActivityPreference {
     save_failed: bool,
     // Never re-enable an old worker after a rapid off/on toggle.
     allowed: Arc<AtomicBool>,
+    conversions: Arc<statistics::Conversions>,
 }
 
 pub struct Hub {
@@ -302,11 +303,41 @@ impl Hub {
         .detach();
     }
 
+    pub(crate) fn conversion(&self, event: statistics::Event, cx: &mut Context<Self>) {
+        if !statistics::scheduled(self.mode)
+            || platform::host() != Some(birch_feed::Platform::WindowsX64)
+            || (!self.activity.busy && !self.activity.enabled)
+        {
+            return;
+        }
+        let Some(dir) = self.profile.clone() else {
+            return;
+        };
+        let allowed = self.activity.allowed.clone();
+        let conversions = self.activity.conversions.clone();
+        let occurred = crate::library::now();
+        cx.spawn(async move |_, cx| {
+            // Give the user time to opt out even when the tray has been running
+            // for a while. No event or retry queue is persisted to disk.
+            cx.background_executor()
+                .timer(statistics::FIRST_DELAY)
+                .await;
+            cx.background_spawn(async move {
+                let _ = conversions.report(&dir, event, occurred, &allowed);
+            })
+            .await;
+        })
+        .detach();
+    }
+
     fn activity_saved(&mut self, result: anyhow::Result<bool>, cx: &mut Context<Self>) {
         self.activity.busy = false;
         self.activity.save_failed = result.is_err();
         self.activity.enabled = result.unwrap_or(false);
-        self.activity.allowed = Arc::new(AtomicBool::new(self.activity.enabled));
+        // A panel may have opened before the first preference read finished.
+        self.activity
+            .allowed
+            .store(self.activity.enabled, Ordering::Release);
         cx.notify();
     }
 
@@ -318,6 +349,8 @@ impl Hub {
             return;
         };
         self.activity.allowed.store(false, Ordering::Release);
+        self.activity.allowed = Arc::default();
+        self.activity.conversions = Arc::default();
         self.activity.busy = true;
         self.activity.enabled = enabled;
         self.activity.save_failed = false;
@@ -407,6 +440,9 @@ impl Hub {
             let (ok, editor) = job.await;
             this.update(cx, |hub, cx| {
                 hub.library.editor = editor;
+                if ok && !is_page {
+                    hub.conversion(statistics::Event::EditorLaunched, cx);
+                }
                 hub.message = match (ok, is_page) {
                     (true, true) => None,
                     (true, false) => Some(Message::Opened),
@@ -582,7 +618,7 @@ pub(crate) fn watch_tray(
                             .last_blur
                             .is_some_and(|t| t.elapsed() < Duration::from_millis(180))
                         {
-                            crate::show(h.clone(), Some(anchor), cx);
+                            crate::show(h.clone(), Some(anchor), true, cx);
                         }
                     }
                     TrayCommand::Launch
@@ -594,7 +630,9 @@ pub(crate) fn watch_tray(
                     TrayCommand::Refresh => {
                         h.update(cx, |app, cx| app.refresh(cx));
                     }
-                    TrayCommand::Show | TrayCommand::Launch => crate::show(h.clone(), None, cx),
+                    TrayCommand::Show | TrayCommand::Launch => {
+                        crate::show(h.clone(), None, true, cx)
+                    }
                 }
             });
         }
