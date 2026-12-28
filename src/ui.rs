@@ -64,7 +64,8 @@ pub struct Hub {
     message: Option<Message>,
     opening: bool,
     tray: Option<crate::tray::Tray>,
-    pub(crate) hidden: bool,
+    pub(crate) creating: bool,
+    last_blur: Option<std::time::Instant>,
 }
 
 impl Drop for Hub {
@@ -102,7 +103,8 @@ impl Hub {
             message: None,
             opening: false,
             tray: None,
-            hidden: false,
+            creating: false,
+            last_blur: None,
         };
         if mode != Mode::Demo {
             hub.tray = crate::tray::Tray::new(hub.preferences.russian).ok();
@@ -110,7 +112,7 @@ impl Hub {
         // The focused action disappears when the review panel replaces a card.
         // Intercept shortcuts once per Hub, including when no button owns focus.
         let weak = cx.weak_entity();
-        cx.intercept_keystrokes(move |event, _, cx| {
+        cx.intercept_keystrokes(move |event, window, cx| {
             let key = &event.keystroke;
             let refresh = key.key == "r" && (key.modifiers.control || key.modifiers.platform);
             if (key.key == "escape" || refresh)
@@ -118,6 +120,11 @@ impl Hub {
                     .update(cx, |app, cx| {
                         if refresh {
                             app.refresh(cx)
+                        } else if app.resident()
+                            && (matches!(app.step, Step::Idle) && app.expanded.is_none()
+                                || app.step.busy())
+                        {
+                            window.remove_window();
                         } else {
                             app.cancel(cx)
                         }
@@ -131,6 +138,34 @@ impl Hub {
         hub.theme(cx);
         hub.refresh(cx);
         hub
+    }
+
+    pub(crate) fn resident(&self) -> bool {
+        self.tray.is_some()
+    }
+
+    pub(crate) fn compact(&self) -> bool {
+        self.resident() || (cfg!(windows) && self.mode == Mode::Demo)
+    }
+
+    pub(crate) fn anchor(&self) -> Option<crate::tray::Anchor> {
+        self.tray.as_ref().and_then(crate::tray::Tray::anchor)
+    }
+
+    pub(crate) fn bind_panel(&mut self, window: &mut gpui_kit::Window, cx: &mut Context<Self>) {
+        self.last_blur = None;
+        let mut active = window.is_window_active();
+        cx.observe_window_activation(window, move |hub, window, _| {
+            if window.is_window_active() {
+                active = true;
+            } else if active {
+                active = false;
+                // Explorer can take focus before forwarding the very same tray click.
+                hub.last_blur = Some(std::time::Instant::now());
+                window.remove_window();
+            }
+        })
+        .detach();
     }
 
     pub(crate) fn applying(&self) -> bool {
@@ -422,38 +457,72 @@ impl Hub {
     }
 }
 
-pub(crate) fn watch_tray(hub: &gpui_kit::Entity<Hub>, cx: &mut App) {
+#[cfg(windows)]
+pub(crate) fn watch_tray(
+    hub: &gpui_kit::Entity<Hub>,
+    events: async_channel::Receiver<crate::tray::NativeEvent>,
+    cx: &mut App,
+) {
     use crate::tray::TrayCommand;
-    if hub.read(cx).tray.is_none() {
+    if !hub.read(cx).resident() {
         return;
     }
     let h = hub.clone();
     cx.spawn(async move |cx| {
-        loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(140))
-                .await;
+        while let Ok(event) = events.recv().await {
             cx.update(|cx| {
-                let Some(command) = h.read(cx).tray.as_ref().and_then(|tray| tray.next()) else {
+                let Some(cmd) = h
+                    .read(cx)
+                    .tray
+                    .as_ref()
+                    .and_then(|icon| icon.command(event))
+                else {
                     return;
                 };
-                match command {
-                    TrayCommand::Quit if !h.read(cx).applying() => cx.quit(),
-                    TrayCommand::Quit => {}
-                    TrayCommand::Launch if h.read(cx).library.editor.is_some() => {
-                        h.update(cx, |app, cx| app.open(None, cx))
+                match cmd {
+                    TrayCommand::Quit => {
+                        if !h.read(cx).applying() {
+                            cx.quit()
+                        }
                     }
-                    other => {
-                        h.update(cx, |app, cx| {
-                            app.hidden = false;
-                            if other == TrayCommand::Refresh {
-                                app.refresh(cx);
-                            }
-                        });
-                        crate::show(h.clone(), cx);
+                    TrayCommand::Toggle(anchor) => {
+                        if let Some(handle) = cx.windows().first().copied() {
+                            let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        } else if !h
+                            .read(cx)
+                            .last_blur
+                            .is_some_and(|t| t.elapsed() < Duration::from_millis(180))
+                        {
+                            crate::show(h.clone(), Some(anchor), cx);
+                        }
                     }
+                    TrayCommand::Launch
+                        if h.read(cx).library.editor.is_some()
+                            && matches!(h.read(cx).step, Step::Idle) =>
+                    {
+                        h.update(cx, |app, cx| app.open(None, cx));
+                    }
+                    TrayCommand::Refresh => {
+                        h.update(cx, |app, cx| app.refresh(cx));
+                    }
+                    TrayCommand::Show | TrayCommand::Launch => crate::show(h.clone(), None, cx),
                 }
-            })
+            });
+        }
+    })
+    .detach();
+
+    // The tray remains useful even with no windows. Do not create a service or
+    // touch the network when offline or when no publisher keys are configured.
+    let weak = hub.downgrade();
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_secs(3600))
+                .await;
+            if weak.update(cx, |app, cx| app.refresh(cx)).is_err() {
+                break;
+            }
         }
     })
     .detach();

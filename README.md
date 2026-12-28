@@ -6,7 +6,9 @@ Birch Hub 0.1.0 is a standalone desktop launcher for Birch tools, built with Rus
 
 - Discover an installed Birchpad, launch it, and view stable releases and compatible packages from the signed [Registry](https://github.com/SecurityTrip/birch-registry/commit/c72327af11c6c35b20ba84f4cb4ad149fe4d0f19).
 - Switch English/Russian and Birch/Forest themes. Use Tab, Enter, Space, Escape and Ctrl+R or Cmd+R.
-- On Windows, use **Minimize to tray** to keep Hub available in the notification area. Double-click the icon to restore the window. Right-click to open Hub, launch the editor, refresh or quit. Closing the regular window exits.
+- On Windows, Hub starts in the notification area. A single click toggles a compact panel beside the icon on the corresponding display. Closing the panel or clicking elsewhere leaves Hub and any transfer running. Escape on the main list hides the panel. Escape in details returns to the list.
+- Launching Hub again opens the existing process. Right-click the icon to open Hub, launch the editor, refresh the list or quit. Hub refreshes the list hourly. It does not register itself for startup at sign-in.
+- On macOS and Linux, or if tray creation fails, the standard desktop window is available and closing it exits the application.
 - An eligible Windows x64 Setup can be downloaded after review and run after a second confirmation. Other formats use the release page for manual installation. Current Birchpad installations keep their own update channel.
 - A Windows x64 installation of Hub made by Velopack can update itself from a separate signed feed. Portable and other builds use manual updates.
 
@@ -18,6 +20,7 @@ Use the toolchain specified in `rust-toolchain.toml`. See [CI](.github/workflows
 
 ```sh
 cargo run --locked
+cargo run --locked -- --show
 cargo run --locked -- --offline --status
 cargo run --locked -- --demo
 cargo fmt --all --check
@@ -25,7 +28,7 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 ```
 
-`--status` prints a short summary without opening a window. `--offline` disables network requests and web links. `--demo` is only available in debug builds. It uses the [test fixtures](tests/fixtures/README.md) and fixed time with no real application launches or downloads. The optional `ui-driver` feature enables GPUI Kit test automation in debug builds. Never distribute a build with the driver enabled.
+`--show` opens the panel immediately. A second launch does not change the mode or profile of the running instance. `--status` prints a short summary without opening a window. `--offline` disables network requests and web links. `--demo` is only available in debug builds. It uses the [test fixtures](tests/fixtures/README.md) and fixed time with no real application launches or downloads. The optional `ui-driver` feature enables GPUI Kit test automation in debug builds. Never distribute a build with the driver enabled.
 
 [Packaging](packaging/README.md) covers Windows Setup, ZIP, full self-update package, Linux ZIP and macOS disk images. The CI package job is manual. It never creates a release or signs production artifacts.
 

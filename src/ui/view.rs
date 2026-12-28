@@ -1,4 +1,4 @@
-use gpui_kit::{Image, ImageFormat, ImageSource, img};
+use gpui_kit::{Image, ImageFormat, ImageSource, StyledImage, img};
 use std::sync::{Arc, LazyLock, atomic::Ordering};
 
 static EDITOR_ICON: LazyLock<Arc<Image>> = LazyLock::new(|| {
@@ -70,6 +70,7 @@ impl Hub {
 
     fn header(&self, cx: &mut Context<Self>) -> Div {
         let p = self.palette();
+        let compact = self.compact();
         let dark = self.preferences.dark;
         let language = if self.preferences.russian { "EN" } else { "RU" };
         let switch = self.t("Переключить на английский", "Switch to Russian");
@@ -80,15 +81,15 @@ impl Hub {
         };
         row()
             .flex_none()
-            .px(px(24.))
-            .h(px(64.))
-            .gap_2()
+            .px(px(if compact { 12. } else { 24. }))
+            .h(px(if compact { 48. } else { 64. }))
+            .gap(px(if compact { 4. } else { 8. }))
             .bg(rgb(p.surface))
             .border_b_1()
             .border_color(rgb(p.border))
             .child(
                 row()
-                    .size(px(32.))
+                    .size(px(if compact { 26. } else { 32. }))
                     .justify_center()
                     .bg(rgb(p.accent))
                     .rounded(px(9.))
@@ -101,10 +102,10 @@ impl Hub {
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(19.))
+                    .text_size(px(if compact { 16. } else { 19. }))
                     .child("Birch Hub"),
             )
-            .when(self.mode != Mode::Normal, |bar| {
+            .when(!compact && self.mode != Mode::Normal, |bar| {
                 bar.child(
                     self.small(if self.mode == Mode::Demo {
                         self.t("Демо", "Demo")
@@ -118,24 +119,6 @@ impl Hub {
                 )
             })
             .child(spacer())
-            .when(self.tray.is_some(), |bar| {
-                let label = self.t("Свернуть в трей", "Minimize to tray");
-                bar.child(
-                    Button::new("to-tray")
-                        .ghost()
-                        .tooltip(label)
-                        .accessibility_label(label)
-                        .icon(icon("icons/panel-bottom.svg"))
-                        .disabled(self.applying())
-                        .on_click(cx.listener(|app, _, window, cx| {
-                            if app.tray.is_some() && !app.applying() {
-                                app.hidden = true;
-                                window.remove_window();
-                                cx.notify();
-                            }
-                        })),
-                )
-            })
             .child(
                 Button::new("language")
                     .ghost()
@@ -157,6 +140,21 @@ impl Hub {
                     .accessibility_label(theme)
                     .on_click(cx.listener(|this, _, _, cx| this.appearance(true, cx))),
             )
+            .when(compact, |bar| {
+                let label = if self.resident() {
+                    self.t("Скрыть", "Hide")
+                } else {
+                    self.t("Закрыть", "Close")
+                };
+                bar.child(
+                    Button::new("close-panel")
+                        .ghost()
+                        .icon(icon("icons/close.svg"))
+                        .tooltip(label)
+                        .accessibility_label(label)
+                        .on_click(|_, window, _| window.remove_window()),
+                )
+            })
     }
 
     fn version_summary(&self, id: &str) -> String {
@@ -223,6 +221,7 @@ impl Hub {
     }
 
     fn details(&self, id: &str, cx: &mut Context<Self>) -> Div {
+        let compact = self.compact();
         let p = self.palette();
         let mut info = col()
             .pt_3()
@@ -255,7 +254,7 @@ impl Hub {
                                 platform_label(item.download.platform),
                                 kind_label(item.kind)
                             ))
-                            .w(px(190.))
+                            .w(px(if compact { 158. } else { 190. }))
                             .text_color(rgb(if compatible { p.accent } else { p.muted })),
                         )
                         .child(self.small(format!(
@@ -323,40 +322,60 @@ impl Hub {
         let busy = self.opening || !matches!(self.step, Step::Idle);
         let expanded = self.expanded.as_deref() == Some(id);
         let current = id == HUB || id == PAD && self.library.editor.is_some();
+        let compact = self.compact();
+        let icon_size = px(if compact { 36. } else { 48. });
         let glyph = if id == HUB {
             "icons/layout-dashboard.svg"
         } else {
             "icons/gallery-vertical-end.svg"
         };
         let product_icon = if id == PAD {
+            let placeholder = move || {
+                row()
+                    .size(icon_size)
+                    .rounded(px(9.))
+                    .justify_center()
+                    .bg(rgb(p.selected))
+                    .child(icon("icons/file-text.svg").text_color(rgb(p.accent)))
+                    .into_any_element()
+            };
             img(ImageSource::Image(EDITOR_ICON.clone()))
-                .size(px(48.))
+                .with_loading(placeholder)
+                .with_fallback(placeholder)
+                .size(icon_size)
                 .flex_none()
                 .into_any_element()
         } else {
             row()
                 .flex_none()
-                .size(px(48.))
-                .rounded(px(13.))
+                .size(icon_size)
+                .rounded(px(if compact { 9. } else { 13. }))
                 .justify_center()
                 .bg(rgb(p.selected))
-                .child(icon(glyph).with_size(px(26.)).text_color(rgb(p.accent)))
+                .child(
+                    icon(glyph)
+                        .with_size(px(if compact { 20. } else { 26. }))
+                        .text_color(rgb(p.accent)),
+                )
                 .into_any_element()
         };
-        let mut content = row().gap(px(14.)).child(product_icon).child(
-            col()
-                .min_w_0()
-                .flex_1()
-                .gap_1()
-                .child(
-                    div()
-                        .truncate()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(17.))
-                        .child(name.to_owned()),
-                )
-                .child(self.small(self.version_summary(id)).truncate()),
-        );
+        let mut content = row()
+            .gap(px(if compact { 8. } else { 14. }))
+            .child(product_icon)
+            .child(
+                col()
+                    .min_w_0()
+                    .flex_1()
+                    .gap_1()
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(if compact { 15. } else { 17. }))
+                            .child(name.to_owned()),
+                    )
+                    .child(self.small(self.version_summary(id)).truncate()),
+            );
         let key = SharedString::from(format!("action-{id}"));
         let task = self.library.task(id);
         if id == PAD && current {
@@ -379,7 +398,7 @@ impl Hub {
                 action_button(key, label, self.language())
                     .primary()
                     .disabled(busy || self.refreshing)
-                    .icon(icon("icons/arrow-down.svg"))
+                    .when(!compact, |btn| btn.icon(icon("icons/arrow-down.svg")))
                     .on_click(cx.listener(move |hub, _, _, cx| hub.review(task.clone(), cx))),
             );
         } else if self.mode == Mode::Normal
@@ -395,7 +414,8 @@ impl Hub {
             content = content.child(
                 action_button(key, Label::OpenPage, self.language())
                     .outline()
-                    .icon(icon("icons/external-link.svg"))
+                    .when(!compact, |btn| btn.icon(icon("icons/external-link.svg")))
+                    .when(compact, |btn| btn.label(self.t("Релизы", "Releases")))
                     .disabled(busy)
                     .on_click(cx.listener(move |hub, _, _, cx| hub.open(Some(url.clone()), cx))),
             );
@@ -436,10 +456,10 @@ impl Hub {
                 })),
         );
         col()
-            .p(px(18.))
+            .p(px(if compact { 10. } else { 18. }))
             .flex_none()
             .gap_3()
-            .rounded(px(13.))
+            .rounded(px(if compact { 9. } else { 13. }))
             .border_1()
             .border_color(rgb(p.border))
             .bg(rgb(if self.preferences.dark {
@@ -484,7 +504,7 @@ impl Hub {
         let asset = task.download();
         let mut section = col()
             .gap_3()
-            .p(px(20.))
+            .p(px(if self.compact() { 12. } else { 20. }))
             .border_1()
             .border_color(rgb(p.border))
             .rounded_lg()
@@ -588,7 +608,10 @@ impl Hub {
             return self.t("Проверяем приложения…", "Checking applications…");
         }
         if self.mode == Mode::Demo {
-            return self.t("Подпись каталога проверена", "Catalog signature verified");
+            return self.t("Подпись проверена", "Signature verified");
+        }
+        if self.mode == Mode::Offline {
+            return self.t("Автономный режим", "Offline");
         }
         match self.library.catalog.origin {
             Origin::Live => self.t("Каталог проверен", "Catalog verified"),
@@ -605,23 +628,25 @@ impl Hub {
 impl Render for Hub {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
+        let compact = self.compact();
         let can_refresh = matches!(self.step, Step::Idle) && !self.opening && !self.refreshing;
         let mut body = col()
             .id("products")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .px(px(24.))
-            .py(px(22.))
-            .gap_3();
+            .px(px(if compact { 12. } else { 24. }))
+            .py(px(if compact { 8. } else { 22. }))
+            .gap(px(if compact { 8. } else { 12. }));
         let refresh = self.t("Обновить список", "Refresh");
         body = body.child(
             row()
-                .mb_1()
+                .flex_none()
+                .when(!compact, |r| r.mb_1())
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(23.))
+                        .text_size(px(if compact { 16. } else { 23. }))
                         .child(self.t("Приложения", "Applications")),
                 )
                 .child(spacer())
@@ -629,7 +654,10 @@ impl Render for Hub {
                     Button::new("refresh")
                         .ghost()
                         .icon(icon("icons/refresh-cw.svg"))
-                        .label(refresh)
+                        .when(!compact, |b| b.label(refresh))
+                        .when(compact, |b| {
+                            b.small().tooltip(refresh).accessibility_label(refresh)
+                        })
                         .disabled(!can_refresh)
                         .on_click(cx.listener(|hub, _, _, cx| hub.refresh(cx))),
                 ),
@@ -650,12 +678,20 @@ impl Render for Hub {
                 }
                 if let Some(message) = self.message {
                     body = body.child(self.small(self.message(message)));
+                } else if compact && self.mode == Mode::Demo {
+                    body = body.child(self.small(self.t(
+                        "Демо · загрузка и запуск отключены",
+                        "Demo · downloads and launch disabled",
+                    )));
                 } else if self.mode == Mode::Demo {
                     body = body.child(self.small(self.t(
                         "Тестовый каталог. Загрузка и установка отключены.",
                         "Test catalog. Downloads and installation are disabled.",
                     )));
-                } else if self.library.catalog.origin == Origin::Disabled && !self.refreshing {
+                } else if !compact
+                    && self.library.catalog.origin == Origin::Disabled
+                    && !self.refreshing
+                {
                     body = body.child(self.small(self.t(
                         "Каталог пока не подключён. Доступен запуск установленных приложений.",
                         "The catalog is not connected yet. You can launch installed apps.",
@@ -678,14 +714,17 @@ impl Render for Hub {
             .bg(rgb(p.background))
             .text_color(rgb(p.text))
             .text_size(px(14.))
+            .when(compact, |panel| {
+                panel.border_1().border_color(rgb(p.border))
+            })
             .child(self.header(cx))
             .child(body)
             .child(
                 row()
                     .flex_none()
                     .gap_2()
-                    .h(px(44.))
-                    .px(px(24.))
+                    .h(px(if compact { 34. } else { 44. }))
+                    .px(px(if compact { 14. } else { 24. }))
                     .border_t_1()
                     .border_color(rgb(p.border))
                     .child(div().size(px(7.)).rounded_full().bg(rgb(
@@ -695,10 +734,12 @@ impl Render for Hub {
                             p.muted
                         },
                     )))
-                    .child(self.small(self.status()))
+                    .child(self.small(self.status()).min_w_0().truncate())
                     .child(spacer())
                     .child(self.small(self.library.platform.map(platform_label).unwrap_or("—")))
-                    .child(self.small(format!("·  Hub {}", library::version()))),
+                    .when(!compact, |bar| {
+                        bar.child(self.small(format!("·  Hub {}", library::version())))
+                    }),
             )
     }
 }

@@ -58,3 +58,48 @@ fn toggle_details_language_and_palette(cx: &mut TestAppContext) {
     cx.update(|window, cx| window.click("details-birchpad", cx));
     assert!(hub.read_with(cx, |h, _| h.expanded.is_none()));
 }
+
+#[cfg(windows)]
+#[gpui_kit::test]
+fn tray_layout_fits_both_actions_in_the_popup(cx: &mut TestAppContext) {
+    use gpui_kit::{Bounds, WindowBounds, px, size};
+    cx.update(gpui_kit::init);
+    let opening = cx.update(|cx| {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(408.), px(322.)),
+                cx,
+            ))),
+            ..WindowOptions::default()
+        };
+        gpui_kit::open_window(options, cx, |_, cx| {
+            cx.new(|cx| {
+                let mut app = Hub::new(None, Mode::Demo, cx);
+                app.library.platform = Some(Platform::WindowsX64);
+                app
+            })
+        })
+    });
+    let (window, _hub) = cx.foreground_executor().block_test(opening).unwrap();
+    let cx = VisualTestContext::from_window(window, cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        for item in [
+            "close-panel",
+            "language",
+            "theme",
+            "refresh",
+            "details-birchpad",
+            "action-birchpad",
+            "details-birch-hub",
+        ] {
+            let rect = window.find(item).bounds();
+            assert!(
+                rect.left() >= px(0.) && rect.right() <= px(408.) && rect.bottom() <= px(322.),
+                "clipped {item}: {rect:?}"
+            );
+        }
+    });
+}

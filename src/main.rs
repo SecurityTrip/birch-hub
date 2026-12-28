@@ -2,9 +2,12 @@
 
 use gpui_kit::{Entity, QuitMode};
 mod feeds;
+#[cfg(windows)]
+mod instance;
 mod library;
 mod network;
 mod platform;
+mod popup;
 mod self_update;
 mod transfer;
 mod tray;
@@ -70,53 +73,110 @@ fn main() {
         }
         return;
     }
+    let show_now = args.iter().any(|a| a == "--show");
+    #[cfg(windows)]
+    let owner = match profile.as_deref().map(instance::start).transpose() {
+        Ok(Some(instance::Start::Forwarded)) => return,
+        Ok(Some(instance::Start::Primary(handle))) => Some(handle),
+        Ok(None) => None,
+        Err(err) => {
+            // A broken profile must not strand the user with an invisible app.
+            eprintln!("Birch Hub profile lock: {err}");
+            None
+        }
+    };
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
+            #[cfg(windows)]
+            let events = tray::events();
             let hub = cx.new(|cx| ui::Hub::new(profile, mode, cx));
             let keep = hub.clone();
             cx.on_window_closed(move |cx, _| {
-                if cx.windows().is_empty() && !keep.read(cx).hidden {
+                if cx.windows().is_empty() && !keep.read(cx).resident() {
                     cx.quit();
                 }
             })
             .detach();
-            ui::watch_tray(&hub, cx);
-            show(hub, cx);
+
+            #[cfg(windows)]
+            {
+                if let Some(primary) = owner {
+                    instance::listen(primary, hub.clone(), cx);
+                }
+                ui::watch_tray(&hub, events, cx);
+            }
+            if show_now || !hub.read(cx).resident() {
+                show(hub, None, cx);
+            }
         });
 }
 
-fn show(hub: Entity<ui::Hub>, cx: &mut App) {
-    if let Some(handle) = cx.windows().first().copied() {
-        let _ = handle.update(cx, |_, window, _| window.activate_window());
+fn show(hub: Entity<ui::Hub>, anchor: Option<tray::Anchor>, cx: &mut App) {
+    if hub.read(cx).creating {
         return;
     }
-    let bounds = Bounds::centered(None, size(px(700.), px(485.)), cx);
+    if let Some(handle) = cx.windows().first().copied() {
+        let _ = handle.update(cx, |_, window, _| {
+            if !window.is_window_active() {
+                window.activate_window();
+            }
+        });
+        return;
+    }
+    let resident = hub.read(cx).resident();
+    let compact = hub.read(cx).compact();
     let driven = cfg!(all(feature = "ui-driver", debug_assertions))
         && std::env::var_os("GPUI_KIT_DRIVER").is_some();
-    let options = WindowOptions {
-        show: true,
-        focus: !driven,
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        window_min_size: Some(size(px(550.), px(410.))),
-        app_id: Some("io.github.securitytrip.birchhub".into()),
-        ..Default::default()
+    let mut options = if compact {
+        popup::options(cx, anchor.or_else(|| hub.read(cx).anchor()))
+    } else {
+        let bounds = Bounds::centered(None, size(px(700.), px(485.)), cx);
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(550.), px(410.))),
+            app_id: Some("io.github.securitytrip.birchhub".into()),
+            ..Default::default()
+        }
     };
+    options.focus = !driven;
+    hub.update(cx, |app, _| app.creating = true);
+    let retained = hub.clone();
     let open = gpui_kit::open_window(options, cx, move |window, cx| {
         window.set_window_title("Birch Hub");
-        let weak = hub.downgrade();
-        window.on_window_should_close(cx, move |_, cx| {
-            weak.upgrade().is_none_or(|h| !h.read(cx).applying())
-        });
+        if resident {
+            hub.update(cx, |app, cx| app.bind_panel(window, cx));
+        } else {
+            let weak = hub.downgrade();
+            window.on_window_should_close(cx, move |_, cx| {
+                weak.upgrade().is_none_or(|h| !h.read(cx).applying())
+            });
+        }
         hub
     });
     cx.spawn(async move |cx| {
-        if let Err(e) = open.await {
-            eprintln!("Birch Hub window failed: {e}");
-            cx.update(|cx| cx.quit());
-        }
+        let result = open.await;
+        cx.update(|cx| {
+            retained.update(cx, |app, _| app.creating = false);
+            match result {
+                Err(e) => {
+                    eprintln!("Birch Hub window failed: {e}");
+                    if !resident {
+                        cx.quit();
+                    }
+                }
+                Ok((handle, _)) if resident && !driven => {
+                    let _ = handle.update(cx, |_, window, _| {
+                        if !window.is_window_active() {
+                            window.activate_window();
+                        }
+                    });
+                }
+                _ => {}
+            }
+        });
     })
     .detach();
 }
