@@ -1,0 +1,59 @@
+[package]
+name = "birch-hub"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/SecurityTrip/birch-hub"
+description = "Native desktop launcher and signed installer catalog for Birch applications"
+publish = false
+
+[features]
+ui-driver = ["gpui-kit/driver"]
+
+[dependencies]
+anyhow = "1"
+birch-feed = { git = "https://github.com/SecurityTrip/birch-kit.git", rev = "8990a34241d4b0473ddb51158a89aee4b2aa03e9" }
+birch-ui = { git = "https://github.com/SecurityTrip/birch-kit.git", rev = "8990a34241d4b0473ddb51158a89aee4b2aa03e9", features = ["gpui"] }
+roxmltree = "0.21"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sys-locale = "0.3"
+tempfile = "3"
+url = "2.5"
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider","platform-verifier","win-system-proxy"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs","std","tls12"] }
+
+[target.'cfg(windows)'.dependencies]
+tray-icon = { version = "0.21", default-features = false }
+velopack = { version = "=1.3.39-g8d2844f", features = ["public-utils"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+gpui-kit = { version = "1.1", default-features = false, features = ["component", "assets", "x11", "web-threads","gpui-fast"] }
+
+[target.'cfg(not(any(target_os = "linux", target_os = "freebsd")))'.dependencies]
+gpui-kit = { version = "1.1", default-features = false, features = ["component", "assets", "x11", "web-threads","gpui-pre"] }
+
+[build-dependencies]
+embed-resource = "3"
+
+[dev-dependencies]
+gpui-kit = { version = "1.1", default-features = false, features = ["test-support"] }
+
+[patch.crates-io]
+gpui_platform_linux = { path = "compat/gpui-platform-linux" }
+accesskit_unix = { path = "compat/accesskit-unix" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

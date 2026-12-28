@@ -1,0 +1,463 @@
+mod view;
+use gpui_kit::AppContext as _;
+
+use birch_ui::{BIRCH, FOREST, Language, Palette};
+use gpui_kit::{
+    App, Context,
+    component::{Theme, ThemeMode},
+    rgb,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    path::PathBuf,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
+
+use crate::{
+    library::{Library, Mode, Task},
+    platform,
+    transfer::{self, Applied, Progress, Staged},
+};
+
+#[derive(Serialize, Deserialize, Default)]
+struct Preferences {
+    dark: bool,
+    russian: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Message {
+    Opened,
+    LaunchFailed,
+    InstallFailed,
+    Installed,
+    Cancelled,
+    Demo,
+    CannotSave,
+    PageFailed,
+}
+
+enum Step {
+    Idle,
+    Review(Task),
+    Downloading(Task, Arc<Progress>),
+    Ready(Staged),
+    Applying,
+    Failed(Task),
+}
+
+impl Step {
+    fn busy(&self) -> bool {
+        matches!(self, Self::Downloading(..) | Self::Applying)
+    }
+}
+
+pub struct Hub {
+    profile: Option<PathBuf>,
+    mode: Mode,
+    library: Library,
+    preferences: Preferences,
+    expanded: Option<String>,
+    refreshing: bool,
+    step: Step,
+    message: Option<Message>,
+    opening: bool,
+    tray: Option<crate::tray::Tray>,
+    pub(crate) hidden: bool,
+}
+
+impl Drop for Hub {
+    fn drop(&mut self) {
+        if let Step::Downloading(_, progress) = &self.step {
+            progress.cancelled.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Hub {
+    pub fn new(profile: Option<PathBuf>, mode: Mode, cx: &mut Context<Self>) -> Self {
+        let preferences = profile
+            .as_ref()
+            .and_then(|dir| {
+                let file = dir.join("appearance.json");
+                if std::fs::metadata(&file).ok()?.len() > 1024 {
+                    return None;
+                }
+                serde_json::from_slice(&std::fs::read(file).ok()?).ok()
+            })
+            .unwrap_or_else(|| Preferences {
+                dark: false,
+                russian: Language::resolve("auto", sys_locale::get_locale().as_deref())
+                    == Language::Ru,
+            });
+        let mut hub = Self {
+            mode,
+            profile,
+            preferences,
+            library: Library::empty(),
+            expanded: None,
+            refreshing: false,
+            step: Step::Idle,
+            message: None,
+            opening: false,
+            tray: None,
+            hidden: false,
+        };
+        if mode != Mode::Demo {
+            hub.tray = crate::tray::Tray::new(hub.preferences.russian).ok();
+        }
+        // The focused action disappears when the review panel replaces a card.
+        // Intercept shortcuts once per Hub, including when no button owns focus.
+        let weak = cx.weak_entity();
+        cx.intercept_keystrokes(move |event, _, cx| {
+            let key = &event.keystroke;
+            let refresh = key.key == "r" && (key.modifiers.control || key.modifiers.platform);
+            if (key.key == "escape" || refresh)
+                && weak
+                    .update(cx, |app, cx| {
+                        if refresh {
+                            app.refresh(cx)
+                        } else {
+                            app.cancel(cx)
+                        }
+                    })
+                    .is_ok()
+            {
+                cx.stop_propagation();
+            }
+        })
+        .detach();
+        hub.theme(cx);
+        hub.refresh(cx);
+        hub
+    }
+
+    pub(crate) fn applying(&self) -> bool {
+        matches!(self.step, Step::Applying)
+    }
+    fn palette(&self) -> Palette {
+        if self.preferences.dark { FOREST } else { BIRCH }
+    }
+    fn language(&self) -> Language {
+        if self.preferences.russian {
+            Language::Ru
+        } else {
+            Language::En
+        }
+    }
+    fn t(&self, ru: &'static str, en: &'static str) -> &'static str {
+        if self.preferences.russian { ru } else { en }
+    }
+
+    fn theme(&self, cx: &mut App) {
+        let p = self.palette();
+        Theme::change(
+            if self.preferences.dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            },
+            None,
+            cx,
+        );
+        Theme::update(cx, |theme| {
+            let colors = &mut theme.colors;
+            colors.background = rgb(p.background).into();
+            colors.foreground = rgb(p.text).into();
+            colors.primary = rgb(p.accent).into();
+            colors.primary_foreground = rgb(p.background).into();
+            colors.primary_hover = rgb(if self.preferences.dark {
+                0x91d5a8
+            } else {
+                0x205b39
+            })
+            .into();
+            colors.primary_active = colors.primary_hover;
+            colors.accent = rgb(p.hovered).into();
+            colors.accent_foreground = rgb(p.text).into();
+            colors.muted = rgb(p.surface).into();
+            colors.muted_foreground = rgb(p.muted).into();
+            colors.ring = rgb(p.accent).into();
+            colors.border = rgb(p.border).into();
+        });
+    }
+
+    fn appearance(&mut self, dark: bool, cx: &mut Context<Self>) {
+        if dark {
+            self.preferences.dark = !self.preferences.dark;
+            self.theme(cx);
+        } else {
+            self.preferences.russian = !self.preferences.russian;
+            if self.tray.is_some()
+                && let Ok(next) = crate::tray::Tray::new(self.preferences.russian)
+            {
+                self.tray = Some(next);
+            }
+        }
+        if let Some(dir) = &self.profile {
+            let saved = (|| -> anyhow::Result<()> {
+                std::fs::create_dir_all(dir)?;
+                let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+                serde_json::to_writer(&mut temp, &self.preferences)?;
+                temp.persist(dir.join("appearance.json"))?;
+                Ok(())
+            })();
+            if saved.is_err() {
+                self.message = Some(Message::CannotSave);
+            }
+        }
+        cx.notify();
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.refreshing || self.opening || !matches!(self.step, Step::Idle) {
+            return;
+        }
+        self.message = None;
+        let mode = self.mode;
+        if mode == Mode::Demo {
+            self.library = Library::load(None, mode);
+            cx.notify();
+            return;
+        }
+        self.refreshing = true;
+        let dir = self.profile.clone();
+        // Make local launch independent of both update endpoints.
+        let local =
+            cx.background_spawn(async move { Library::load(dir.as_deref(), Mode::Offline) });
+        let dir = self.profile.clone();
+        cx.spawn(async move |this, cx| {
+            let local = local.await;
+            let library = if mode == Mode::Normal
+                && (local.catalog.origin != crate::feeds::Origin::Disabled
+                    || local.updates.origin != crate::feeds::Origin::Disabled)
+            {
+                if this
+                    .update(cx, |hub, cx| {
+                        hub.library = local;
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                cx.background_spawn(async move { Library::load(dir.as_deref(), mode) })
+                    .await
+            } else {
+                local
+            };
+            this.update(cx, |hub, cx| {
+                hub.library = library;
+                hub.refreshing = false;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn open(&mut self, page: Option<String>, cx: &mut Context<Self>) {
+        if self.mode == Mode::Demo {
+            self.message = Some(Message::Demo);
+            cx.notify();
+            return;
+        }
+        if self.opening || self.step.busy() || !matches!(self.step, Step::Idle) {
+            return;
+        }
+        if page.is_some() && self.mode != Mode::Normal {
+            return;
+        }
+        self.opening = true;
+        let is_page = page.is_some();
+        let job = cx.background_spawn(async move {
+            let result = match page {
+                Some(url) => platform::open_page(&url),
+                None => platform::launch(),
+            };
+            (result.is_ok(), platform::detect())
+        });
+        cx.spawn(async move |this, cx| {
+            let (ok, editor) = job.await;
+            this.update(cx, |hub, cx| {
+                hub.library.editor = editor;
+                hub.message = match (ok, is_page) {
+                    (true, true) => None,
+                    (true, false) => Some(Message::Opened),
+                    (false, true) => Some(Message::PageFailed),
+                    (false, false) => Some(Message::LaunchFailed),
+                };
+                cx.notify();
+            })
+            .ok();
+            cx.background_executor()
+                .timer(Duration::from_millis(900))
+                .await;
+            this.update(cx, |hub, cx| {
+                hub.opening = false;
+                cx.notify()
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn review(&mut self, task: Task, cx: &mut Context<Self>) {
+        if self.refreshing || self.opening || !matches!(self.step, Step::Idle) {
+            return;
+        }
+        self.expanded = None;
+        self.message = None;
+        self.step = Step::Review(task);
+        cx.notify();
+    }
+
+    fn cancel(&mut self, cx: &mut Context<Self>) {
+        match &self.step {
+            Step::Downloading(_, p) => p.cancelled.store(true, Ordering::Relaxed),
+            Step::Applying => return,
+            _ => {
+                self.step = Step::Idle;
+                self.message = None;
+                self.expanded = None;
+            }
+        }
+        cx.notify();
+    }
+
+    fn download(&mut self, cx: &mut Context<Self>) {
+        let (Step::Review(task) | Step::Failed(task)) = &self.step else {
+            return;
+        };
+        let Some(profile) = self.profile.clone() else {
+            return;
+        };
+        let mode = self.mode;
+        if mode != Mode::Normal {
+            return;
+        }
+        let p = Arc::new(Progress::default());
+        let task = task.clone();
+        self.step = Step::Downloading(task.clone(), p.clone());
+        self.message = None;
+        let watch = p.clone();
+        let job = cx.background_spawn(async move { transfer::stage(task, &profile, mode, &p) });
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let busy = this
+                    .update(cx, |hub, cx| {
+                        if matches!(&hub.step,Step::Downloading(_,p) if Arc::ptr_eq(&watch,p)) {
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !busy {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            this.update(cx, |hub, cx| {
+                if let Step::Downloading(task, p) = &hub.step {
+                    if p.cancelled.load(Ordering::Relaxed) {
+                        hub.step = Step::Idle;
+                        hub.message = Some(Message::Cancelled);
+                    } else {
+                        hub.step = match result {
+                            Ok(file) => Step::Ready(file),
+                            Err(_) => Step::Failed(task.clone()),
+                        };
+                    }
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn apply(&mut self, cx: &mut Context<Self>) {
+        if self.mode != Mode::Normal || !matches!(self.step, Step::Ready(_)) {
+            return;
+        }
+        let Some(dir) = self.profile.clone() else {
+            return;
+        };
+        let Step::Ready(file) = std::mem::replace(&mut self.step, Step::Applying) else {
+            return;
+        };
+        let mode = self.mode;
+        let job = cx.background_spawn(async move {
+            let result = file.apply(&dir, mode);
+            (result, platform::detect())
+        });
+        cx.spawn(async move |this, cx| {
+            let (result, editor) = job.await;
+            this.update(cx, |hub, cx| {
+                hub.step = Step::Idle;
+                hub.library.editor = editor;
+                match result {
+                    Ok(Applied::Restart) => cx.quit(),
+                    Ok(Applied::Editor) => hub.message = Some(Message::Installed),
+                    Err(_) => hub.message = Some(Message::InstallFailed),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+}
+
+pub(crate) fn watch_tray(hub: &gpui_kit::Entity<Hub>, cx: &mut App) {
+    use crate::tray::TrayCommand;
+    if hub.read(cx).tray.is_none() {
+        return;
+    }
+    let h = hub.clone();
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(140))
+                .await;
+            cx.update(|cx| {
+                let Some(command) = h.read(cx).tray.as_ref().and_then(|tray| tray.next()) else {
+                    return;
+                };
+                match command {
+                    TrayCommand::Quit if !h.read(cx).applying() => cx.quit(),
+                    TrayCommand::Quit => {}
+                    TrayCommand::Launch if h.read(cx).library.editor.is_some() => {
+                        h.update(cx, |app, cx| app.open(None, cx))
+                    }
+                    other => {
+                        h.update(cx, |app, cx| {
+                            app.hidden = false;
+                            if other == TrayCommand::Refresh {
+                                app.refresh(cx);
+                            }
+                        });
+                        crate::show(h.clone(), cx);
+                    }
+                }
+            })
+        }
+    })
+    .detach();
+}
+
+#[cfg(test)]
+mod tests;
