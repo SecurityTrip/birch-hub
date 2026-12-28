@@ -53,9 +53,12 @@ def wait_until(predicate, label, seconds=90):
         time.sleep(0.4)
 
 
-def status(exe, version, pad):
+def status(exe, version, pad, *, candidate=None):
     output = subprocess.check_output([exe, "--offline", "--status"], timeout=30, text=True)
     require(f"Birch Hub {version} | Some(WindowsX64)" in output, f"unexpected status {output!r}")
+    if candidate is not None:
+        expected = f"Birch Hub {version} | Some(WindowsX64) | catalog Unavailable | updates Unavailable"
+        require(output.partition("\n")[0] == expected, f"Unexpected candidate status {output!r}")
     require(("Birchpad: detected (0.9.7)" in output) == pad, f"unexpected editor state {output!r}")
     print(output.strip())
 
@@ -206,12 +209,13 @@ def check_update(work, hub, editor_hash, editor, sentinel):
     passed("Uninstalled updated Hub and preserved Birchpad and its profile marker")
 
 
-def smoke(work):
+def smoke(work, *, candidate=None):
     hub = Path(os.environ["LOCALAPPDATA"]) / "BirchHub"
     pad = hub.parent / "Birchpad"
     require(not hub.exists() and not pad.exists(), "requires a clean profile")
-    original = OUTPUT / PLATFORM
-    require((original / SUMS).read_bytes() == checksums(original, names_for(PLATFORM)), "artifact hash mismatch")
+    original = candidate or OUTPUT / PLATFORM
+    if candidate is None:
+        require((original / SUMS).read_bytes() == checksums(original, names_for(PLATFORM)), "artifact hash mismatch")
     setup_file = original / f"birch-hub-{FIRST}-windows-x64-setup.exe"
     portable = original / f"birch-hub-{FIRST}-windows-x64.zip"
     with zipfile.ZipFile(portable) as archive:
@@ -219,13 +223,15 @@ def smoke(work):
     portable_exe = work / "portable/birch-hub.exe"
     portable_exe.parent.mkdir()
     portable_exe.write_bytes(binary)
-    status(portable_exe, FIRST, False)
+    status(portable_exe, FIRST, False, candidate=candidate)
+    if candidate is not None:
+        status(portable_exe, FIRST, False, candidate=candidate)
     passed(f"Clean ZIP launch {portable.name} SHA-256 {sha(portable)}")
     setup(setup_file, hub)
     app = installed(hub, "birch-hub.exe", "BirchHub", FIRST)
     require(sha(app) == sha(portable_exe), "Setup differs from ZIP")
-    status(app, FIRST, False)
-    status(app, FIRST, False)
+    status(app, FIRST, False, candidate=candidate)
+    status(app, FIRST, False, candidate=candidate)
     passed(f"Original Setup, clean first launch and repeat offline launch {setup_file.name} SHA-256 {sha(setup_file)}")
     pad_setup = work / PAD_NAME
     with urllib.request.urlopen(PAD_URL, timeout=90) as remote, pad_setup.open("xb") as f:
@@ -237,12 +243,20 @@ def smoke(work):
     sentinel = pad / "hub-test-marker"
     with sentinel.open("xb") as f:
         f.write(b"preserve")
-    status(app, FIRST, True)
+    if candidate is not None:
+        settings = Path(os.environ["APPDATA"]) / "Birchpad" / "settings.toml"
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        with settings.open("xb") as f:
+            f.write(b"# Hub candidate profile marker")
+    status(app, FIRST, True, candidate=candidate)
     passed("Hub detected the installed Birchpad 0.9.7")
     uninstall(hub, "birch-hub.exe")
     require(sha(editor) == editor_hash and sentinel.read_bytes() == b"preserve", "Birchpad changed")
+    if candidate is not None:
+        require(settings.read_bytes() == b"# Hub candidate profile marker", "Editor settings changed")
     passed("Removed original Hub without affecting Birchpad")
-    check_update(work, hub, editor_hash, editor, sentinel)
+    if candidate is None:
+        check_update(work, hub, editor_hash, editor, sentinel)
 
 
 if __name__ == "__main__":

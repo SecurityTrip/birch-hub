@@ -1,0 +1,54 @@
+name: Verify Birch Hub 0.1.0 candidate
+
+on:
+  push:
+    branches: [qa/candidate-0.1.0]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  PYTHONUTF8: "1"
+  CANDIDATE_RUN: "52402638847"
+  CANDIDATE_SHA: "050e8d433255615dbc13d93260fa6eab28f377be"
+
+jobs:
+  smoke:
+    if: github.repository == 'SecurityTrip/birch-hub'
+    name: Candidate / ${{ matrix.package }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, package: windows-x64 }
+          - { os: ubuntu-latest, package: linux-x64 }
+          - { os: macos-latest, package: macos-arm64 }
+          - { os: macos-15-intel, package: macos-x64 }
+    steps:
+      - name: Check disposable runner and source run
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          actual=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CANDIDATE_RUN" \
+            --jq '[.head_repository.full_name, .head_sha, .head_branch, .path, .event, .status, .conclusion] | join(" ")')
+          test "${actual%$'\r'}" = "$GITHUB_REPOSITORY $CANDIDATE_SHA main .github/workflows/checks.yml workflow_dispatch completed success"
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          repository: SecurityTrip/birch-hub
+          run-id: ${{ env.CANDIDATE_RUN }}
+          name: birch-hub-release-candidate
+          path: target/hub-packages/combined
+      - name: Verify hashes, install, check offline status and remove
+        run: python -B -u packaging/candidate.py ${{ matrix.package }}

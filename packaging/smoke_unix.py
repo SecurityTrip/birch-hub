@@ -68,7 +68,7 @@ def macos_dmg(package, install, bundle_id, version, arch):
     return exe
 
 
-def smoke(target):
+def smoke(target, *, candidate=None):
     require(os.getenv("CI") == "true" and os.getenv("RUNNER_ENVIRONMENT") == "github-hosted",
             "Only disposable GitHub-hosted CI runners are allowed")
     from package import BUNDLE_ID, OUTPUT, PREFIX, SUMS, VERSION, checksums, names_for
@@ -76,20 +76,20 @@ def smoke(target):
     linux = target == "linux-x64"
     expected_platform = {"linux-x64": "LinuxX64", "macos-arm64": "MacosArm64",
                          "macos-x64": "MacosX64"}[target]
-    folder = OUTPUT / target
+    folder = candidate or OUTPUT / target
     package = folder / (PREFIX + target + (".zip" if linux else ".dmg"))
     host = (platform.freedesktop_os_release()["PRETTY_NAME"] if sys.platform == "linux"
             else f"macOS {platform.mac_ver()[0]}")
     steps = []
-    sha = os.environ["GITHUB_SHA"]
+    sha = os.environ["CANDIDATE_SHA" if candidate is not None else "GITHUB_SHA"]
     sentinel = b"# Birchpad profile sentinel\n"
     checksum, result = "—", "FAIL"
     try:
         require(sys.platform == ("linux" if linux else "darwin"), "Wrong runner OS")
-        actual = checksums(folder, names_for(target))
-        checksum = next(line[:64] for line in actual.decode().splitlines()
-                        if line[66:] == package.name)
-        require(actual == (folder / SUMS).read_bytes(), "Staged SHA256SUMS mismatch")
+        if candidate is None:
+            require(checksums(folder, names_for(target)) == (folder / SUMS).read_bytes(),
+                    "Staged SHA256SUMS mismatch")
+        checksum = checksums(folder, [package.name])[:64].decode()
         steps.append("SHA-256")
         with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"], prefix="hub-home-") as tmp:
             home = Path(tmp).resolve()
@@ -117,10 +117,14 @@ def smoke(target):
                         "Missing or invalid staged executable")
                 status = (rf"Birch Hub {re.escape(VERSION)} \| Some\({expected_platform}\) "
                           r"\| catalog (Disabled|Unavailable) \| updates (Disabled|Unavailable)")
+                if candidate is not None:
+                    status = (rf"Birch Hub {re.escape(VERSION)} \| Some\({expected_platform}\) "
+                              r"\| catalog Unavailable \| updates Unavailable")
                 for n in (1, 2):
                     output = subprocess.check_output([exe, "--offline", "--status"], cwd=home,
                                                      env=env, text=True, timeout=30)
                     require(re.fullmatch(status, output.partition("\n")[0]), "Unexpected status")
+                    print(output.strip())
                     steps.append(f"offline #{n}")
             require(not install.exists(), "Temporary installation still present")
             require(all(m.read_bytes() == sentinel for m in markers),
