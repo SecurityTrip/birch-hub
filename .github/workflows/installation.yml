@@ -1,0 +1,84 @@
+name: Installation and update smoke tests
+
+on:
+  push:
+    branches: [qa/install-update]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: install-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  PYTHONUTF8: '1'
+  # Exercise release-only paths, but optimize for test build time.
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "128"
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: "0"
+  CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "false"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+
+jobs:
+  acceptance:
+    name: Install / ${{ matrix.package }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            package: windows-x64
+            triple: x86_64-pc-windows-msvc
+          - os: ubuntu-latest
+            package: linux-x64
+            triple: x86_64-unknown-linux-gnu
+          - os: macos-latest
+            package: macos-arm64
+            triple: aarch64-apple-darwin
+          - os: macos-15-intel
+            package: macos-x64
+            triple: x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Require an ephemeral GitHub runner
+        shell: bash
+        run: test "$RUNNER_ENVIRONMENT" = github-hosted
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          toolchain: "1.100.0"
+          target: ${{ matrix.triple }}
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev \
+            libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev libssl-dev libzstd-dev
+      - name: Build unmodified Hub
+        run: cargo build --release --locked --target ${{ matrix.triple }} --bin birch-hub
+      - name: Test real ZIP or DMG and repeat offline launch
+        if: runner.os != 'Windows'
+        run: |
+          python packaging/package.py ${{ matrix.package }}
+          python packaging/smoke_unix.py ${{ matrix.package }}
+      - name: Prepare pinned Velopack tool
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = (Get-Content -Raw -LiteralPath packaging/velopack-version).Trim()
+          dotnet tool install --tool-path (Join-Path $env:RUNNER_TEMP 'hub-tools') vpk --version $version
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          python packaging/package.py windows-x64 --vpk (Join-Path $env:RUNNER_TEMP 'hub-tools/vpk.exe')
+      - name: Setup, signed self-update, restart and uninstall
+        if: runner.os == 'Windows'
+        run: python -u packaging/smoke_windows.py
