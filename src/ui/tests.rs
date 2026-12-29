@@ -1,4 +1,9 @@
 use super::*;
+use crate::{
+    feeds::Origin,
+    library::{HUB, PAD},
+    transfer::tests::{staged, with_update},
+};
 use birch_feed::Platform;
 use gpui_kit::{
     Entity, TestAppContext, VisualTestContext, WindowOptions, test::TestWindowExt as _,
@@ -9,7 +14,7 @@ fn window(cx: &mut TestAppContext) -> (Entity<Hub>, &mut VisualTestContext) {
     let opening = cx.update(|cx| {
         gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
             cx.new(|cx| {
-                let mut hub = Hub::new(None, Mode::Demo, cx);
+                let mut hub = Hub::new(None, Mode::Demo, false, cx);
                 hub.library.platform = Some(Platform::WindowsX64);
                 hub
             })
@@ -75,7 +80,7 @@ fn tray_layout_fits_both_actions_in_the_popup(cx: &mut TestAppContext) {
         };
         gpui_kit::open_window(options, cx, |_, cx| {
             cx.new(|cx| {
-                let mut app = Hub::new(None, Mode::Demo, cx);
+                let mut app = Hub::new(None, Mode::Demo, false, cx);
                 app.library.platform = Some(Platform::WindowsX64);
                 app
             })
@@ -148,4 +153,152 @@ fn failed_opt_out_blocks_further_attempts_and_preserves_the_error(cx: &mut TestA
         && !h.activity.enabled
         && !h.activity.allowed.load(Ordering::Acquire)));
     assert_eq!(std::fs::read(invalid).unwrap(), b"unchanged");
+}
+
+#[gpui_kit::test]
+fn login_setting_is_only_shown_for_managed_installs_and_reports_save_failures(
+    cx: &mut TestAppContext,
+) {
+    let (hub, cx) = window(cx);
+    let dir = tempfile::tempdir().unwrap();
+    hub.update(cx, |h, cx| {
+        h.profile = Some(dir.path().into());
+        h.mode = Mode::Offline;
+        h.expanded = Some(HUB.into());
+        h.set_autostart(true, |_| panic!("portable"), cx);
+        cx.notify();
+    });
+    cx.update(|w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("start-at-login").is_none());
+    });
+    hub.update(cx, |h, cx| {
+        h.library.managed = true;
+        h.autostart = Some(true);
+        cx.notify();
+    });
+    cx.update(|w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("start-at-login").is_some());
+    });
+    hub.update(cx, |h, cx| {
+        h.set_autostart(false, |_| anyhow::bail!("denied"), cx);
+        assert!(h.autostart_error);
+        assert_eq!(h.autostart, Some(true));
+        for enabled in [false, true] {
+            h.set_autostart(
+                enabled,
+                |value| {
+                    assert_eq!(value, enabled);
+                    Ok(())
+                },
+                cx,
+            );
+            assert_eq!(h.autostart, Some(enabled));
+            assert!(!h.autostart_error);
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn startup_update_waits_for_the_first_online_refresh_and_never_auto_installs_the_editor(
+    cx: &mut TestAppContext,
+) {
+    let (hub, cx) = window(cx);
+    let dir = tempfile::tempdir().unwrap();
+    hub.update(cx, |h, _| {
+        h.mode = Mode::Normal;
+        h.profile = Some(dir.path().into());
+        h.library = with_update();
+        assert!(h.library.task(PAD).is_some());
+        h.startup_update_pending = true;
+        h.refreshing = true;
+        assert!(h.take_startup_update().is_none());
+        h.refreshing = false;
+        h.opening = true;
+        assert!(h.take_startup_update().is_none());
+        h.opening = false;
+        assert!(matches!(h.take_startup_update(), Some(Task::Update(..))));
+        assert!(h.take_startup_update().is_none(), "only once per launch");
+
+        for mode in [Mode::Offline, Mode::Demo] {
+            h.mode = mode;
+            h.startup_update_pending = true;
+            assert!(h.take_startup_update().is_none());
+        }
+        h.mode = Mode::Normal;
+        for origin in [Origin::Cached, Origin::Unavailable, Origin::Disabled] {
+            h.library.updates.origin = origin;
+            h.startup_update_pending = true;
+            assert!(h.take_startup_update().is_none());
+        }
+        h.library.updates.origin = Origin::Live;
+        h.library.managed = false;
+        h.startup_update_pending = true;
+        assert!(h.take_startup_update().is_none(), "portable");
+        h.library.managed = true;
+        h.library.platform = Some(Platform::WindowsArm64);
+        h.startup_update_pending = true;
+        assert!(h.take_startup_update().is_none());
+        h.library.platform = Some(Platform::WindowsX64);
+        h.library.updates.document = None;
+        h.startup_update_pending = true;
+        assert!(h.take_startup_update().is_none(), "editor alone");
+    });
+}
+
+#[gpui_kit::test]
+fn startup_skips_the_prompt_only_for_hub_and_releases_the_ui_if_reverification_fails(
+    cx: &mut TestAppContext,
+) {
+    let (hub, cx) = window(cx);
+    let dir = tempfile::tempdir().unwrap();
+    hub.update(cx, |h, cx| {
+        h.mode = Mode::Normal;
+        h.profile = Some(dir.path().into());
+        h.library = with_update();
+        for (id, automatic) in [(PAD, false), (PAD, true), (HUB, false)] {
+            let progress = Arc::new(Progress::default());
+            let file = staged(&h.library, id, dir.path());
+            h.step = Step::Downloading(file.task.clone(), progress.clone());
+            h.finish_download(&progress, Ok(file), automatic, cx);
+            assert!(matches!(h.step, Step::Ready(_)));
+            h.cancel(cx);
+        }
+        let progress = Arc::new(Progress::default());
+        let file = staged(&h.library, HUB, dir.path());
+        h.step = Step::Downloading(file.task.clone(), progress.clone());
+        // The temporary profile has no trusted feed. Final verification must fail
+        // before Velopack can be invoked, even after successful staging.
+        h.finish_download(&progress, Ok(file), true, cx);
+        assert!(h.applying());
+    });
+    cx.run_until_parked();
+    assert!(hub.read_with(cx, |h, _| matches!(h.step, Step::Idle)
+        && matches!(h.message, Some(Message::UpdateFailed))));
+}
+
+#[gpui_kit::test]
+fn failed_cancelled_or_stale_startup_download_never_restarts_hub(cx: &mut TestAppContext) {
+    let (hub, cx) = window(cx);
+    let dir = tempfile::tempdir().unwrap();
+    hub.update(cx, |h, cx| {
+        h.mode = Mode::Normal;
+        h.profile = Some(dir.path().into());
+        h.library = with_update();
+        let progress = Arc::new(Progress::default());
+        let task = h.library.task(HUB).unwrap();
+        h.step = Step::Downloading(task.clone(), progress.clone());
+        h.finish_download(&Arc::default(), Err(anyhow::anyhow!("stale")), true, cx);
+        assert!(matches!(h.step, Step::Downloading(..)));
+        h.finish_download(&progress, Err(anyhow::anyhow!("offline")), true, cx);
+        assert!(matches!(h.step, Step::Idle));
+        assert!(matches!(h.message, Some(Message::UpdateFailed)));
+        h.step = Step::Downloading(task, progress.clone());
+        h.cancel(cx);
+        let ready = staged(&h.library, HUB, dir.path());
+        h.finish_download(&progress, Ok(ready), true, cx);
+        assert!(matches!(h.step, Step::Idle));
+        assert!(matches!(h.message, Some(Message::Cancelled)));
+    });
 }

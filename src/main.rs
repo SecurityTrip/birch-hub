@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use gpui_kit::{Entity, QuitMode};
+mod autostart;
 mod feeds;
 #[cfg(windows)]
 mod instance;
@@ -26,9 +27,20 @@ fn main() {
         std::process::exit(2);
     }
     #[cfg(windows)]
+    let mut restarted = false;
+    #[cfg(windows)]
     if !demo && !status {
         velopack::VelopackApp::build()
+            // Only our signed update feed may authorize a package, never the local cache alone.
             .set_auto_apply_on_startup(false)
+            .on_after_install_fast_callback(|_| {
+                let _ = autostart::initialize();
+            })
+            .on_after_update_fast_callback(|_| {
+                let _ = autostart::initialize();
+            })
+            .on_before_uninstall_fast_callback(|_| autostart::uninstall())
+            .on_restarted(|_| restarted = true)
             .run();
     }
     let mode = if demo {
@@ -76,9 +88,17 @@ fn main() {
     }
     let show_now = args.iter().any(|a| a == "--show");
     #[cfg(windows)]
+    let launch = if !show_now && args.iter().any(|arg| arg == "--startup") {
+        instance::Launch::Startup
+    } else if show_now && statistics::scheduled(mode) {
+        instance::Launch::Explicit
+    } else {
+        instance::Launch::Regular
+    };
+    #[cfg(windows)]
     let owner = match profile
         .as_deref()
-        .map(|dir| instance::start(dir, show_now && statistics::scheduled(mode)))
+        .map(|dir| instance::start(dir, launch))
         .transpose()
     {
         Ok(Some(instance::Start::Forwarded)) => return,
@@ -90,6 +110,11 @@ fn main() {
             None
         }
     };
+    // A restart after applying a package must not trigger another automatic handoff.
+    #[cfg(windows)]
+    let auto_update = !cfg!(debug_assertions) && owner.is_some() && !restarted;
+    #[cfg(not(windows))]
+    let auto_update = false;
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .with_quit_mode(QuitMode::Explicit)
@@ -97,7 +122,7 @@ fn main() {
             gpui_kit::init(cx);
             #[cfg(windows)]
             let events = tray::events();
-            let hub = cx.new(|cx| ui::Hub::new(profile, mode, cx));
+            let hub = cx.new(|cx| ui::Hub::new(profile, mode, auto_update, cx));
             let keep = hub.clone();
             cx.on_window_closed(move |cx, _| {
                 if cx.windows().is_empty() && !keep.read(cx).resident() {

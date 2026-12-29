@@ -250,6 +250,27 @@ impl Hub {
             info = info.child(self.small(app.path.display().to_string()).truncate());
         }
         if id == HUB && self.mode != Mode::Demo && self.profile.is_some() {
+            if let Some(enabled) = self.autostart {
+                let label = self.t(
+                    "Запускать в трее при входе в Windows",
+                    "Start in the tray at Windows sign-in",
+                );
+                info = info.child(
+                    Switch::new("start-at-login")
+                        .label(label)
+                        .accessibility_label(label)
+                        .checked(enabled)
+                        .on_change(cx.listener(|hub, checked: &bool, _, cx| {
+                            hub.set_autostart(*checked, crate::autostart::set, cx)
+                        })),
+                );
+                if self.autostart_error {
+                    info = info.child(self.small(self.t(
+                        "Не удалось настроить автозапуск. Проверьте настройки Windows.",
+                        "Could not configure startup. Check Windows settings.",
+                    )));
+                }
+            }
             let label = self.t("Статистика установок", "Installation statistics");
             let description = if self.library.platform == Some(Platform::WindowsX64) {
                 self.t(
@@ -537,6 +558,10 @@ impl Hub {
             Message::InstallFailed => self.t(
                 "Не удалось завершить установку. Проверьте состояние приложения.",
                 "Installation did not finish. Check the installed application.",
+            ),
+            Message::UpdateFailed => self.t(
+                "Не удалось обновить Birch Hub. Можно повторить вручную.",
+                "Birch Hub could not update. You can retry manually.",
             ),
             Message::Installed => self.t("Birchpad установлен.", "Birchpad installed."),
             Message::LaunchFailed => self.t(

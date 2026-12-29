@@ -34,6 +34,7 @@ enum Message {
     Opened,
     LaunchFailed,
     InstallFailed,
+    UpdateFailed,
     Installed,
     Cancelled,
     Demo,
@@ -68,6 +69,9 @@ struct ActivityPreference {
 
 pub struct Hub {
     activity: ActivityPreference,
+    autostart: Option<bool>,
+    autostart_error: bool,
+    startup_update_pending: bool,
     profile: Option<PathBuf>,
     mode: Mode,
     library: Library,
@@ -92,7 +96,12 @@ impl Drop for Hub {
 }
 
 impl Hub {
-    pub fn new(profile: Option<PathBuf>, mode: Mode, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        profile: Option<PathBuf>,
+        mode: Mode,
+        auto_update: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let preferences = profile
             .as_ref()
             .and_then(|dir| {
@@ -107,8 +116,16 @@ impl Hub {
                 russian: Language::resolve("auto", sys_locale::get_locale().as_deref())
                     == Language::Ru,
             });
+        let autostart = if mode != Mode::Demo && profile.is_some() {
+            crate::autostart::initialize()
+        } else {
+            None
+        };
         let mut hub = Self {
             activity: ActivityPreference::default(),
+            autostart_error: matches!(autostart, Some(Err(_))),
+            autostart: autostart.map(|result| result.unwrap_or(false)),
+            startup_update_pending: auto_update && mode == Mode::Normal && profile.is_some(),
             mode,
             profile,
             preferences,
@@ -262,6 +279,22 @@ impl Hub {
         cx.notify();
     }
 
+    fn set_autostart(
+        &mut self,
+        enabled: bool,
+        save: impl FnOnce(bool) -> anyhow::Result<()>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(current) = &mut self.autostart else {
+            return;
+        };
+        self.autostart_error = save(enabled).is_err();
+        if !self.autostart_error {
+            *current = enabled;
+        }
+        cx.notify();
+    }
+
     fn start_activity(&mut self, cx: &mut Context<Self>) {
         let Some(dir) = self.profile.clone() else {
             return;
@@ -407,6 +440,7 @@ impl Hub {
             this.update(cx, |hub, cx| {
                 hub.library = library;
                 hub.refreshing = false;
+                hub.check_startup_update(cx);
                 cx.notify();
             })
             .ok();
@@ -457,12 +491,35 @@ impl Hub {
                 .await;
             this.update(cx, |hub, cx| {
                 hub.opening = false;
+                hub.check_startup_update(cx);
                 cx.notify()
             })
             .ok();
         })
         .detach();
         cx.notify();
+    }
+
+    // A local launch can finish before or after the first online refresh. Wait for
+    // both, then consume this one opportunity, even if no eligible release exists.
+    fn take_startup_update(&mut self) -> Option<Task> {
+        if self.refreshing || self.opening || !std::mem::take(&mut self.startup_update_pending) {
+            return None;
+        }
+        if self.mode != Mode::Normal
+            || self.profile.is_none()
+            || !matches!(self.step, Step::Idle)
+            || self.library.updates.origin != crate::feeds::Origin::Live
+        {
+            return None;
+        }
+        self.library.task(crate::library::HUB)
+    }
+
+    fn check_startup_update(&mut self, cx: &mut Context<Self>) {
+        if let Some(task @ Task::Update(..)) = self.take_startup_update() {
+            self.begin_download(task, true, cx);
+        }
     }
 
     fn review(&mut self, task: Task, cx: &mut Context<Self>) {
@@ -492,6 +549,10 @@ impl Hub {
         let (Step::Review(task) | Step::Failed(task)) = &self.step else {
             return;
         };
+        self.begin_download(task.clone(), false, cx);
+    }
+
+    fn begin_download(&mut self, task: Task, automatic: bool, cx: &mut Context<Self>) {
         let Some(profile) = self.profile.clone() else {
             return;
         };
@@ -500,11 +561,12 @@ impl Hub {
             return;
         }
         let p = Arc::new(Progress::default());
-        let task = task.clone();
         self.step = Step::Downloading(task.clone(), p.clone());
         self.message = None;
         let watch = p.clone();
-        let job = cx.background_spawn(async move { transfer::stage(task, &profile, mode, &p) });
+        let worker = p.clone();
+        let job =
+            cx.background_spawn(async move { transfer::stage(task, &profile, mode, &worker) });
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -529,22 +591,46 @@ impl Hub {
         cx.spawn(async move |this, cx| {
             let result = job.await;
             this.update(cx, |hub, cx| {
-                if let Step::Downloading(task, p) = &hub.step {
-                    if p.cancelled.load(Ordering::Relaxed) {
-                        hub.step = Step::Idle;
-                        hub.message = Some(Message::Cancelled);
-                    } else {
-                        hub.step = match result {
-                            Ok(file) => Step::Ready(file),
-                            Err(_) => Step::Failed(task.clone()),
-                        };
-                    }
-                    cx.notify();
-                }
+                hub.finish_download(&p, result, automatic, cx);
             })
             .ok();
         })
         .detach();
+        cx.notify();
+    }
+
+    fn finish_download(
+        &mut self,
+        progress: &Arc<Progress>,
+        result: anyhow::Result<Staged>,
+        automatic: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Step::Downloading(task, active) = &self.step else {
+            return;
+        };
+        if !Arc::ptr_eq(progress, active) {
+            return;
+        }
+        if progress.cancelled.load(Ordering::Relaxed) {
+            self.step = Step::Idle;
+            self.message = Some(Message::Cancelled);
+        } else {
+            match result {
+                Ok(file) => {
+                    let restart = automatic && file.task.is_update();
+                    self.step = Step::Ready(file);
+                    if restart {
+                        self.apply(cx);
+                    }
+                }
+                Err(_) if automatic => {
+                    self.step = Step::Idle;
+                    self.message = Some(Message::UpdateFailed);
+                }
+                Err(_) => self.step = Step::Failed(task.clone()),
+            }
+        }
         cx.notify();
     }
 
@@ -559,18 +645,22 @@ impl Hub {
             return;
         };
         let mode = self.mode;
+        let update = file.task.is_update();
         let job = cx.background_spawn(async move {
             let result = file.apply(&dir, mode);
-            (result, platform::detect())
+            (result, if update { None } else { platform::detect() })
         });
         cx.spawn(async move |this, cx| {
             let (result, editor) = job.await;
             this.update(cx, |hub, cx| {
                 hub.step = Step::Idle;
-                hub.library.editor = editor;
+                if !update {
+                    hub.library.editor = editor;
+                }
                 match result {
                     Ok(Applied::Restart) => cx.quit(),
                     Ok(Applied::Editor) => hub.message = Some(Message::Installed),
+                    Err(_) if update => hub.message = Some(Message::UpdateFailed),
                     Err(_) => hub.message = Some(Message::InstallFailed),
                 }
                 cx.notify();
