@@ -69,6 +69,12 @@ The checks use the original UTF-8 signed payload, expected product, UTC validity
 
 The profile directory is `%LOCALAPPDATA%/BirchHub/profile` on Windows, `~/Library/Application Support/BirchHub` on macOS and `$XDG_DATA_HOME/birch-hub` (default `~/.local/share/birch-hub`) on Linux. Only known installation locations are inspected. Portable copies in arbitrary folders are not detected. Windows MSI and Linux binaries may lack trusted version information.
 
+## Automatic signature renewal
+
+[GitHub Actions](.github/workflows/renew.yml) checks the live document, API mirror and release assets daily at 05:23 UTC. Once the signature is seven days old or has at most 14 days left, a dedicated locked branch renews it for 30 days from signing and verifies the published bytes. Only the validity window and signatures can change. New versions, withdrawals and key rotation still require manual review.
+
+Use `check` to validate without publishing. The repository owner can run `renew-now` on `renewal-v1` for an early renewal. See the [operations guide in Russian](https://github.com/SecurityTrip/birch-registry/blob/3d5a399c5ef69195b9992fd06016a7c1dcd89a09/docs/renewal.md) for setup and recovery.
+
 ## Sources
 
 The Git dependency is pinned in Cargo.toml and Cargo.lock. To experiment with a sibling checkout, change the two package dependencies locally to `../birch-kit/crates/feed` and `../birch-kit/crates/ui` and retain the GPUI feature on the latter. Restore the pinned dependencies and lockfile before CI.
