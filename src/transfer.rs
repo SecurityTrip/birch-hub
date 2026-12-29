@@ -1,4 +1,4 @@
-//! Two-step installation. The UI cannot request execution without a verified staged file.
+//! Both manual installs and startup updates require a verified staged file.
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -157,9 +157,9 @@ impl Staged {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::library::PAD;
+    use crate::library::{HUB, HUB_PAGE, PAD};
     use std::io::Cursor;
 
     struct Fake(&'static [u8]);
@@ -190,6 +190,104 @@ mod tests {
         installer.download.sha256 =
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into();
         lib
+    }
+
+    // Keep the original signed fixture intact. Model a future stable package after
+    // feed validation, using the same three test bytes as the fixture.
+    pub(crate) fn with_update() -> Library {
+        let mut next = crate::library::version();
+        next.patch += 1;
+        with_version(next)
+    }
+
+    fn with_version(next: birch_feed::Version) -> Library {
+        let mut lib = sample();
+        let mut updates = crate::feeds::updates(
+            tempfile::tempdir().unwrap().path(),
+            include_str!("../tests/fixtures/hub.pub"),
+            1_700_000_001,
+            || Ok(include_bytes!("../tests/fixtures/hub.json").to_vec()),
+        );
+        let release = &mut updates.document.as_mut().unwrap().releases[0];
+        release.page = format!("{HUB_PAGE}/tag/v{next}");
+        let download = &mut release.packages[0].download;
+        download.file = format!("birch-hub-{next}-windows-x64-full.nupkg");
+        download.url = format!("{HUB_PAGE}/download/v{next}/{}", download.file);
+        release.version = next;
+        lib.managed = true;
+        lib.updates = updates;
+        lib
+    }
+
+    #[test]
+    fn only_a_newer_stable_hub_package_from_the_expected_source_is_eligible() {
+        let current = crate::library::version();
+        for version in [
+            birch_feed::Version::new(0, 0, 1),
+            current.clone(),
+            format!("{current}+build").parse().unwrap(),
+            format!(
+                "{}.{}.{}-beta.1",
+                current.major,
+                current.minor,
+                current.patch + 1
+            )
+            .parse()
+            .unwrap(),
+        ] {
+            assert!(with_version(version).task(HUB).is_none());
+        }
+        let mut lib = with_update();
+        assert!(matches!(lib.task(HUB), Some(Task::Update(..))));
+        let package = &mut lib.updates.document.as_mut().unwrap().releases[0].packages[0];
+        package.download.url = format!("https://example.org/{}", package.download.file);
+        assert!(lib.task(HUB).is_none());
+        lib.updates.document.as_mut().unwrap().releases[0]
+            .packages
+            .clear();
+        assert!(lib.task(HUB).is_none());
+    }
+
+    pub(crate) fn staged(lib: &Library, id: &str, dir: &Path) -> Staged {
+        stage_inner(
+            lib.task(id).unwrap(),
+            dir,
+            &Fake(b"abc"),
+            &Progress::default(),
+            || Ok(lib.clone()),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_hub_update_only_restarts_after_final_package_and_manifest_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = with_update();
+        let ready = || staged(&lib, HUB, dir.path());
+        let outcome = ready()
+            .apply_with(
+                || Ok(lib.clone()),
+                |task, path, _| {
+                    assert!(task.is_update());
+                    assert_eq!(fs::read(path)?, b"abc");
+                    Ok(Applied::Restart)
+                },
+            )
+            .unwrap();
+        assert_eq!(outcome, Applied::Restart);
+        let mut changed = lib.clone();
+        changed.updates.document.as_mut().unwrap().releases[0].packages[0].sha1 = "0".repeat(40);
+        assert!(
+            ready()
+                .apply_with(|| Ok(changed), |_, _, _| panic!("changed update"))
+                .is_err()
+        );
+        let file = ready();
+        fs::write(&file.path, b"xyz").unwrap();
+        assert!(
+            file.apply_with(|| Ok(lib), |_, _, _| panic!("replaced file"))
+                .is_err()
+        );
     }
 
     #[test]

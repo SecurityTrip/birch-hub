@@ -2,15 +2,22 @@
 
 English · [Русский](README.ru.md)
 
-Birch Hub 0.1.0 is a standalone desktop launcher for Birch tools, built with Rust, GPUI and [Birch Kit](https://github.com/SecurityTrip/birch-kit/commit/8990a34241d4b0473ddb51158a89aee4b2aa03e9). No account is required. Removing Hub leaves the editor and its profile intact.
+Birch Hub 0.1.1 is a standalone desktop launcher for Birch tools, built with Rust, GPUI and [Birch Kit](https://github.com/SecurityTrip/birch-kit/commit/8990a34241d4b0473ddb51158a89aee4b2aa03e9). No account is required. Removing Hub leaves the editor and its profile intact.
 
 - Discover an installed Birchpad, launch it, and view stable releases and compatible packages from the signed [Registry](https://github.com/SecurityTrip/birch-registry/commit/c72327af11c6c35b20ba84f4cb4ad149fe4d0f19).
 - Switch English/Russian and Birch/Forest themes. Use Tab, Enter, Space, Escape and Ctrl+R or Cmd+R.
 - On Windows, Hub starts in the notification area. A single click toggles a compact panel beside the icon on the corresponding display. Closing the panel or clicking elsewhere leaves Hub and any transfer running. Escape on the main list hides the panel. Escape in details returns to the list.
-- Launching Hub again opens the existing process. Right-click the icon to open Hub, launch the editor, refresh the list or quit. Hub refreshes the list hourly. It does not register itself for startup at sign-in.
+- Launching Hub again opens the existing process. Right-click the icon to open Hub, launch the editor, refresh the list or quit. Hub refreshes the list hourly.
 - On macOS and Linux, or if tray creation fails, the standard desktop window is available and closing it exits the application.
-- An eligible Windows x64 Setup can be downloaded after review and run after a second confirmation. Other formats use the release page for manual installation. Current Birchpad installations keep their own update channel.
-- A Windows x64 installation of Hub made by Velopack can update itself from a separate signed feed. Portable and other builds use manual updates.
+- Installing Birchpad on Windows x64 still requires you to confirm the download and then run Setup. Other formats use the release page for manual installation. Current Birchpad installations keep their own update channel.
+
+## Windows sign-in and Hub updates
+
+The Windows x64 Setup edition starts in the system tray by default when you sign in. Expand the **Birch Hub** card and turn off **Start in the tray at Windows sign-in** to disable it for your account. This choice survives app updates. Windows can also disable the entry in Task Manager. Hub respects that restriction even when its own switch is on. Uninstalling removes Hub’s startup entry. Starting at sign-in leaves the panel closed even if another Hub instance is already running.
+
+On a normal start, the installed Hub checks its own signed update feed. When a newer stable Windows x64 package is available, Hub downloads and verifies it, applies it without a prompt and restarts in the tray. An hourly or manual refresh only updates the list. If the live check fails, Hub will not automatically install a cached offer. You can retry manually or restart Hub. The startup switch only controls sign-in.
+
+The first upgrade from 0.1.0 requires the existing manual confirmation. Automatic updates start with 0.1.1. Portable copies, macOS and Linux retain manual updates and do not register for sign-in.
 
 **Development status.** Without configured publisher keys, the corresponding feed stays off. A fresh build can discover and launch local applications and open the official release page on request. The online installation and self-update paths need signed releases and a separate test of the real installers on isolated systems. Hub never reports the list of installed applications.
 

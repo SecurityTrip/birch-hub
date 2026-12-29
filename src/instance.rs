@@ -36,7 +36,14 @@ fn pending(path: &Path) -> Result<bool> {
 const DEFAULT_REQUEST: &str = "show-panel.request";
 const EXPLICIT_REQUEST: &str = "show-panel-explicit.request";
 
-pub fn start(dir: &Path, explicit: bool) -> Result<Start> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Launch {
+    Regular,
+    Explicit,
+    Startup,
+}
+
+pub fn start(dir: &Path, launch: Launch) -> Result<Start> {
     fs::create_dir_all(dir)?;
     let mut options = File::options();
     options.read(true).write(true).create(true).truncate(false);
@@ -49,9 +56,13 @@ pub fn start(dir: &Path, explicit: bool) -> Result<Start> {
     let owner = options.open(dir.join("instance.lock"))?;
     let request = dir.join(DEFAULT_REQUEST);
     if !claim(&owner)? {
+        // Windows may run the login entry after the user has already opened Hub.
+        if launch == Launch::Startup {
+            return Ok(Start::Forwarded);
+        }
         // create_new is atomic. Several launches before the next tray tick
         // coalesce without overwriting a pending request or passing arguments.
-        let request = if explicit {
+        let request = if launch == Launch::Explicit {
             dir.join(EXPLICIT_REQUEST)
         } else {
             request.clone()
@@ -143,7 +154,7 @@ mod tests {
     use std::thread;
 
     fn primary(dir: &Path) -> Instance {
-        let Start::Primary(instance) = start(dir, false).unwrap() else {
+        let Start::Primary(instance) = start(dir, Launch::Regular).unwrap() else {
             panic!("expected ownership");
         };
         instance
@@ -159,7 +170,7 @@ mod tests {
                 .map(|_| {
                     scope.spawn(|| {
                         barrier.wait();
-                        start(&dir, false).unwrap()
+                        start(&dir, Launch::Regular).unwrap()
                     })
                 })
                 .collect();
@@ -179,7 +190,10 @@ mod tests {
         assert_eq!(owners.len(), 1);
         assert_eq!(owners[0].take_request(), Some(false));
         assert_eq!(owners[0].take_request(), None);
-        assert!(matches!(start(&dir, false).unwrap(), Start::Forwarded));
+        assert!(matches!(
+            start(&dir, Launch::Regular).unwrap(),
+            Start::Forwarded
+        ));
         assert_eq!(owners[0].take_request(), Some(false));
     }
 
@@ -187,18 +201,39 @@ mod tests {
     fn explicit_and_implicit_requests_coalesce_without_leaking_into_later_launches() {
         let tmp = tempfile::tempdir().unwrap();
         let owner = primary(tmp.path());
-        assert!(matches!(start(tmp.path(), true).unwrap(), Start::Forwarded));
         assert!(matches!(
-            start(tmp.path(), false).unwrap(),
+            start(tmp.path(), Launch::Explicit).unwrap(),
+            Start::Forwarded
+        ));
+        assert!(matches!(
+            start(tmp.path(), Launch::Regular).unwrap(),
             Start::Forwarded
         ));
         assert_eq!(owner.take_request(), Some(true));
         assert_eq!(owner.take_request(), None);
         assert!(matches!(
-            start(tmp.path(), false).unwrap(),
+            start(tmp.path(), Launch::Regular).unwrap(),
             Start::Forwarded
         ));
         assert_eq!(owner.take_request(), Some(false));
+    }
+
+    #[test]
+    fn a_login_launch_never_requests_a_panel_or_consumes_an_explicit_request() {
+        let tmp = tempfile::tempdir().unwrap();
+        let login = || start(tmp.path(), Launch::Startup).unwrap();
+        let Start::Primary(owner) = login() else {
+            panic!("expected primary")
+        };
+        assert!(matches!(login(), Start::Forwarded));
+        assert_eq!(owner.take_request(), None);
+        assert!(matches!(
+            start(tmp.path(), Launch::Explicit).unwrap(),
+            Start::Forwarded
+        ));
+        assert!(matches!(login(), Start::Forwarded));
+        assert_eq!(owner.take_request(), Some(true));
+        assert_eq!(owner.take_request(), None);
     }
 
     #[test]
@@ -209,7 +244,10 @@ mod tests {
         let first = primary(&a);
         let other = primary(&b);
         assert_eq!(first.take_request(), None);
-        assert!(matches!(start(&a, false).unwrap(), Start::Forwarded));
+        assert!(matches!(
+            start(&a, Launch::Regular).unwrap(),
+            Start::Forwarded
+        ));
         assert_eq!(other.take_request(), None);
         drop(first);
 
@@ -225,12 +263,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("not-a-directory");
         fs::write(&path, b"unchanged").unwrap();
-        assert!(start(&path, false).is_err());
+        assert!(start(&path, Launch::Regular).is_err());
         assert_eq!(fs::read(path).unwrap(), b"unchanged");
 
         let first = primary(tmp.path());
         fs::write(&first.request, b"unexpected contents").unwrap();
-        assert!(start(tmp.path(), false).is_err());
+        assert!(start(tmp.path(), Launch::Regular).is_err());
         assert_eq!(first.take_request(), None);
         assert_eq!(fs::read(&first.request).unwrap(), b"unexpected contents");
     }
